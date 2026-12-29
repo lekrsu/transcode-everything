@@ -46,7 +46,7 @@ They convert real files, so they take a couple of minutes.
 
 ## Contributing
 
-Found something broken? Feel free to open a pull request that fixes it. Please don't open issues without a fix.
+Found something broken? Feel free to open a pull request that fixes it.
 
 ## License
 
