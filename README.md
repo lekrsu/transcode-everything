@@ -1,57 +1,49 @@
 # Transcode Everything
 
-Anything to anything. Drop in a file, see every track inside it, and choose what each one becomes.
-A desktop app for Linux, built on FFmpeg.
+A Linux desktop app for converting video, audio, pictures and subtitles with FFmpeg. You pick what happens to each
+track in a file: copy it, convert it, or leave it out.
+
+## Install
+
+You need FFmpeg, Python 3.11+ and PySide6. On Arch:
+
+    sudo pacman -S ffmpeg pyside6
+
+GPU encoding also needs your video driver (`mesa`, `intel-media-driver` or `nvidia-utils`).
+
+Clone the repo and run it:
 
     ./transcode-everything [files...]
-    ./transcode-everything --scan     # print what this computer can do
-    ./install-launcher                # add it to the application menu
 
-Clone or download this repository and run it from its folder; there is nothing to build. The menu entry points to that
-folder, so run `./install-launcher` again if you move it. `./install-launcher --remove` takes the entry away.
+`./install-launcher` adds it to your application menu, and `./install-launcher --remove` takes it out again. The menu
+entry points at the folder you cloned, so run it again if you move the folder.
 
-## How it decides
+## Usage
 
-- **It tests instead of guessing.** On first start it runs every FFmpeg encoder, GPU decoder and common
-  codec/format pairing for real, and offers only what worked. This takes about 15 seconds. The result is kept in
-  `~/.cache/transcode-everything` and redone when FFmpeg, the kernel or a driver changes. Rare formats are tested
-  the first time you pick them.
-- **It copies when it can.** Changing MKV to MP4 re-encodes only the tracks MP4 cannot hold.
-- **It trims on a timeline.** Drag the ends, or type the times. *Trim without re-encoding* copies every track, which
-  is fast and loses nothing, but video can then only start at a keyframe. The timeline shows where that is.
-- **It checks the result.** FFmpeg can report success on a broken file, so each result is decoded at up to three
-  points and compared with the source.
-- **It never overwrites.** Unfinished files are hidden, and deleted if you stop or something fails.
+The first start takes about 15 seconds while the app tries out your FFmpeg encoders and GPU. After that it only lists
+the ones that worked. `./transcode-everything --scan` prints the list.
 
-## Needs
+Tracks are copied when the new format can hold them and converted when it can't. Finished files get a quick check for
+damage, and existing files are never overwritten.
 
-FFmpeg, Python 3.11 or newer, and PySide6. On Arch: `sudo pacman -S ffmpeg pyside6`, plus a video driver for the
-GPU (`mesa`, `intel-media-driver` or `nvidia-utils`). *This computer → Packages* in the app lists what is missing.
-The app never installs anything.
+To trim, drag the ends of the timeline or type the times. "Trim without re-encoding" is fast and lossless, but the
+video has to start at a keyframe, so you may get a few seconds extra at the beginning. The timeline shows where it
+will start.
 
-## Limits
+## Known limits
 
-- Tested on AMD (VAAPI and Vulkan). NVENC, Quick Sync and AMF follow FFmpeg's documentation but have not been run.
-- Image subtitles (Blu-ray, DVD) can be copied or burned in, not turned into text.
-- Re-encoding Dolby Vision or HDR10+ may keep only the basic HDR10 layer.
-- Trimming without re-encoding can keep a few extra frames at the end, and can damage the first moments of sound in
-  MPG files.
-- Encrypted discs and DRM-protected files cannot be read.
+- I've only tested GPU encoding on AMD. NVIDIA and Intel are supported on paper; please report what breaks.
+- Blu-ray and DVD subtitles are images. They can be copied or burned in, but not converted to text.
+- Re-encoding Dolby Vision or HDR10+ may leave you with plain HDR10.
+- Trimming an MPG without re-encoding can garble the first moments of sound.
+- DRM-protected files and encrypted discs don't work.
 
-## Code
+## Tests
 
-| File | Does |
-| --- | --- |
-| `caps.py` | Tests the machine |
-| `formats.py` | Names, containers, quality settings per encoder |
-| `probe.py` | Reads files |
-| `plan.py` | Decides per track and builds FFmpeg commands |
-| `runner.py` | Runs, pauses, cancels, verifies |
-| `packages.py` | Suggests packages |
-| `app.py`, `cards.py`, `picker.py`, `timeline.py` | The window |
+    python -m pytest tests
 
-Tests convert real files: `python -m pytest tests` (needs `pytest`; on Arch `python-pytest`)
+They convert real files, so they take a couple of minutes.
 
 ## License
 
-[MIT](LICENSE)
+MIT
