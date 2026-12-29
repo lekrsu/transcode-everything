@@ -8,7 +8,8 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDoubleSpinBox, QFormLayout
 
 from . import plan as P
 from .caps import Caps
-from .formats import LOSSLESS_AUDIO, MAIN_CODECS, codec_name, encoder_label, knobs
+from .formats import LOSSLESS_AUDIO, MAIN_CODECS, NORMAL_CODECS, codec_name, encoder_label, family, knobs
+from .picker import Choice, Picker
 
 KIND = {"video": "Video", "audio": "Audio", "subtitle": "Subtitles", "cover": "Cover art", "attachment": "Attachment",
         "data": "Data"}
@@ -75,7 +76,9 @@ class TrackCard(QFrame):
         grid.addLayout(name, 0, 1)
         grid.addWidget(QLabel("→"), 0, 2)
 
-        self.codec = combo(self._codec_items(), self._codec_value(), "What this track becomes")
+        self.codec = Picker()
+        self.codec.setToolTip("What this track becomes")
+        self.codec.set_choices(self._codec_items(), self._codec_value())
         self.codec.setMinimumWidth(230)
         self.codec.currentIndexChanged.connect(self._codec_picked)
         grid.addWidget(self.codec, 0, 3)
@@ -102,20 +105,23 @@ class TrackCard(QFrame):
         s, c = self.t.stream, self.plan.container
         items = []
         if self.caps.fits(s.codec, c) and c.kind != "image" or s.type in ("attachment", "cover") and self.t.action == "copy":
-            items.append(("copy", "Keep as it is"))
+            items.append(Choice("copy", "Keep as it is"))
         elif s.type == "data" and c.id in ("mov", "mp4"):
-            items.append(("copy", "Keep as it is"))
-        if s.type in MAIN_CODECS and not s.bitmap:
-            able = [x for x in self.caps.codecs(s.type) if self.caps.fits(x, c)]
-            first = [x for x in MAIN_CODECS[s.type] if x in able]
-            rest = sorted((x for x in able if x not in first), key=lambda x: codec_name(x).lower())
-            for group in (first, rest):
-                if group:
-                    items += [None] if items else []
-                    items += [("=" + x, "Convert to " + codec_name(x)) for x in group]
+            items.append(Choice("copy", "Keep as it is"))
         if s.type == "subtitle" and c.kind in ("video", "image", "other"):
-            items += [None, ("burn", "Burn into the picture")]
-        return items + ([None] if items else []) + [("drop", "Leave out")]
+            items.append(Choice("burn", "Burn into the picture"))
+        items.append(Choice("drop", "Leave out"))
+        if s.type in MAIN_CODECS and not s.bitmap:
+            main = MAIN_CODECS[s.type]
+            able = sorted((x for x in self.caps.codecs(s.type) if self.caps.fits(x, c)),
+                          key=lambda x: (main.index(x) if x in main else 99, codec_name(x).lower()))
+            gpu = [x for x in able if any(family(e) for e in self.caps.encoders(x))]
+            for x in gpu + [x for x in able if x not in gpu]:
+                # Only video can use the GPU, so only video needs to say so.
+                group = "Convert to" if s.type != "video" else "GPU: fast" if x in gpu else "CPU only: slower"
+                items.append(Choice("=" + x, "Convert to " + codec_name(x), codec_name(x), group,
+                                    "" if s.type != "video" else "GPU" if x in gpu else "CPU", x in NORMAL_CODECS))
+        return items
 
     def _codec_value(self):
         return "=" + self.t.codec if self.t.action == "encode" else self.t.action

@@ -21,8 +21,9 @@ from PySide6.QtWidgets import (QAbstractSlider, QAbstractSpinBox, QApplication, 
 from . import caps as C
 from . import plan as P
 from .cards import TrackCard, combo, dim, fill
-from .formats import MAIN_CODECS, codec_name, encoder_label, family
+from .formats import MAIN_CODECS, NORMAL_FORMATS, codec_name, encoder_label, family
 from .packages import advise
+from .picker import Choice, Picker
 from .probe import detect_crop, human_size, human_time, parse_time, probe
 from .runner import Cancelled, Runner
 
@@ -225,8 +226,7 @@ class Window(QMainWindow):
         box.addWidget(self.form, 1)
         row = QHBoxLayout()
         row.addWidget(QLabel("Save as"))
-        self.format = QComboBox()
-        self.format.setMaxVisibleItems(30)
+        self.format = Picker()
         self.format.setMinimumWidth(190)
         self.format.currentIndexChanged.connect(self.format_picked)
         row.addWidget(self.format)
@@ -425,14 +425,14 @@ class Window(QMainWindow):
         self.title.setText(p.media.name)
         self.about.setText(p.media.describe())
         groups = []
-        for kind, _ in GROUPS:
+        for kind, heading in GROUPS:
             if kind == "image" and not any(t.type == "video" for t in p.tracks):
                 continue
-            group = [(c.id, c.label) for c in self.caps.containers() if c.kind == kind]
+            group = [Choice(c.id, c.label, group=heading, normal=c.id in NORMAL_FORMATS) for c in self.caps.containers() if c.kind == kind]
             if kind == "other":
-                group.sort(key=lambda x: x[1].lower())
-            groups += ([None] if groups else []) + group
-        fill(self.format, groups, p.container.id)
+                group.sort(key=lambda x: x.text.lower())
+            groups += group
+        self.format.set_choices(groups, p.container.id)
         self.all_btn.setVisible(len(self.items) > 1)
         self.name.setText(p.out_name)
         for w, v in ((self.t0, p.start), (self.t1, p.end)):

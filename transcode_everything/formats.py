@@ -38,6 +38,12 @@ MAIN_CODECS = {
     "audio": ["aac", "opus", "mp3", "ac3", "eac3", "flac", "alac", "pcm_s16le", "pcm_s24le", "vorbis", "dts", "truehd"],
     "subtitle": ["subrip", "ass", "mov_text", "webvtt"],
 }
+# The short lists behind the "Normal" tabs. Everything else is under "All".
+NORMAL_CODECS = {"h264", "hevc", "av1", "vvc", "vp9", "prores", "dnxhd", "ffv1", "gif",
+                 "aac", "opus", "mp3", "ac3", "eac3", "flac", "alac", "pcm_s16le", "pcm_s24le",
+                 "subrip", "ass", "mov_text", "webvtt"}
+NORMAL_FORMATS = {"mp4", "mkv", "mov", "webm", "avi", "gif", "mp3", "m4a", "flac", "wav", "opus", "ogg",
+                  "png", "jpg", "webp", "avif", "srt", "ass", "vtt"}
 # When something must be re-encoded and nobody chose, the first one that fits wins.
 DEFAULT_CODECS = {
     "video": ["h264", "av1", "vp9", "vp8", "mpeg4", "mpeg2video", "wmv2", "flv1", "theora", "h263", "gif"],

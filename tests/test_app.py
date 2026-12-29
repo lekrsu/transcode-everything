@@ -5,7 +5,7 @@ import time
 import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-from PySide6.QtWidgets import QApplication, QMessageBox  # noqa: E402
+from PySide6.QtWidgets import QApplication, QMessageBox, QTabWidget  # noqa: E402
 
 from transcode_everything.app import MachineDialog, Window  # noqa: E402
 from transcode_everything.cards import TrackCard  # noqa: E402
@@ -94,6 +94,47 @@ def test_every_codec_can_be_picked(qt, win):
             if box.itemData(i):
                 box.setCurrentIndex(i)
     qt.processEvents()
+
+
+def popup(qt, picker):
+    picker.showPopup()
+    qt.processEvents()
+    tabs = picker.popup.findChild(QTabWidget)
+    rows = {}
+    for i in range(tabs.count()):
+        tree = tabs.widget(i)
+        rows[tabs.tabText(i)] = [(tree.topLevelItem(n).data(0, 0x100), tree.topLevelItem(n).text(1))
+                                 for n in range(tree.topLevelItemCount())]
+    return tabs, rows
+
+
+def test_normal_and_all_tabs(qt, win):
+    pick(win.format, "mkv")
+    box = cards(win)[0].codec
+    tabs, rows = popup(qt, box)
+    shot(box.popup, "6-normal")
+    assert tabs.currentIndex() == 0 and len(rows["Normal"]) < 15 < len(rows["All"])
+    for r in rows.values():
+        badges = [b for _, b in r if b]
+        assert badges == sorted(badges, reverse=True)  # every GPU row is above every CPU row
+    everything = tabs.widget(1)
+    tabs.setCurrentIndex(1)
+    qt.processEvents()
+    shot(box.popup, "7-all")
+    row = next(everything.topLevelItem(n) for n in range(everything.topLevelItemCount())
+               if everything.topLevelItem(n).data(0, 0x100) == "=mpeg2video")
+    everything.itemClicked.emit(row, 0)
+    everything.itemActivated.emit(row, 0)
+    assert box.popup is None and cards(win)[0].t.codec == "mpeg2video"
+    tabs, _ = popup(qt, box)
+    assert tabs.tabText(tabs.currentIndex()) == "All"  # opens where the choice is
+    box.hidePopup()
+    tabs, rows = popup(qt, win.format)
+    shot(win.format.popup, "8-formats")
+    tree = tabs.widget(0)
+    row = next(tree.topLevelItem(n) for n in range(tree.topLevelItemCount()) if tree.topLevelItem(n).data(0, 0x100) == "webm")
+    tree.itemClicked.emit(row, 0)
+    assert win.item().plan.container.id == "webm"
 
 
 def test_mistakes_are_explained(qt, win):

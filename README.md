@@ -40,6 +40,6 @@ The app never installs anything.
 | `plan.py` | Decides per track and builds FFmpeg commands |
 | `runner.py` | Runs, pauses, cancels, verifies |
 | `packages.py` | Suggests packages |
-| `app.py`, `cards.py` | The window |
+| `app.py`, `cards.py`, `picker.py` | The window |
 
 Tests convert real files: `python -m pytest tests`
