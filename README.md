@@ -32,7 +32,7 @@ will start.
 
 ## Known limits
 
-- I've only tested GPU encoding on AMD. NVIDIA and Intel are supported on paper; please report what breaks.
+- I've only tested GPU encoding on AMD. NVIDIA and Intel are supported on paper.
 - Blu-ray and DVD subtitles are images. They can be copied or burned in, but not converted to text.
 - Re-encoding Dolby Vision or HDR10+ may leave you with plain HDR10.
 - Trimming an MPG without re-encoding can garble the first moments of sound.
@@ -43,6 +43,10 @@ will start.
     python -m pytest tests
 
 They convert real files, so they take a couple of minutes.
+
+## Contributing
+
+Found something broken? Feel free to open a pull request that fixes it. Please don't open issues without a fix.
 
 ## License
 
