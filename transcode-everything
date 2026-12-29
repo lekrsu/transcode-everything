@@ -3,13 +3,6 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-try:
-    import PySide6.QtWidgets  # noqa: F401
-except ImportError:
-    from transcode_everything.packages import distro
-    sys.exit("Transcode Everything needs PySide6. Install it with:\n  " + {
-        "arch": "sudo pacman -S pyside6", "debian": "sudo apt install python3-pyside6.qtwidgets",
-        "fedora": "sudo dnf install python3-pyside6"}.get(distro(), "your package manager (PySide6)"))
-from transcode_everything.app import main  # noqa: E402
+from transcode_everything.cli import main  # noqa: E402
 
 sys.exit(main())

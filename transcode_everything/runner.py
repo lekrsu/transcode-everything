@@ -179,13 +179,14 @@ def verify(plan: Plan, path: str) -> list:
         return f"Damage found at {human_time(at)}: {reason(bad[0])}" if bad else ""
 
     first = next((t for t in live if t.type == "video"), None)
-    compare = first and first.action == "encode" and not (first.crop or first.rotate)
+    compare = first and first.action == "encode" and not (first.crop or first.rotate or first.media.mixed)
 
     def similar(at):
         small = "scale=320:180,format=gray,trim=end_frame=1,settb=1/1000,setpts=0"
+        real, own, then = first.media.at(first.stream, at + plan.begin)
         _, _, err = run(["ffmpeg", "-hide_banner", "-nostdin", "-ss", f"{at:.2f}", "-i", "file:" + path,
-                         "-ss", f"{at + plan.begin:.2f}", "-i", "file:" + first.media.path, "-lavfi",
-                         f"[0:v:0]{small}[a];[1:{first.stream.index}]{small}[b];[a][b]ssim", "-f", "null", "-"],
+                         "-ss", f"{then:.2f}", "-i", "file:" + real.path, "-lavfi",
+                         f"[0:v:0]{small}[a];[1:{own.index}]{small}[b];[a][b]ssim", "-f", "null", "-"],
                         timeout=120)
         try:
             score = float(err.split("All:")[1].split()[0])

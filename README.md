@@ -30,6 +30,19 @@ To trim, drag the ends of the timeline or type the times. "Trim without re-encod
 video has to start at a keyframe, so you may get a few seconds extra at the beginning. The timeline shows where it
 will start.
 
+"Try a sample" converts 20 seconds from the middle and plays them, so you can judge quality and size first.
+
+To join files, add them, select the ones you want and press "Join". Drag the clips to change their order. Files that match
+are joined without quality loss; otherwise everything is converted to match the first clip. A file you trimmed before
+joining stays trimmed.
+
+To convert without the window, say what you want with `--to` or `--preset`:
+
+    ./transcode-everything --to mp4 --video hevc --resolution 1080 holiday/*.mov
+    ./transcode-everything --preset small --out ~/converted recordings/
+
+Add `--join` to make one file out of all of them. `--help` lists the rest.
+
 ## Known limits
 
 - I've only tested GPU encoding on AMD. NVIDIA and Intel are supported on paper.

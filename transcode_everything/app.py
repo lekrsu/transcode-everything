@@ -1,10 +1,9 @@
 """The window."""
 from __future__ import annotations
 
-import argparse
-import mimetypes
 import os
 import shlex
+import shutil
 import sys
 import tempfile
 import threading
@@ -12,7 +11,7 @@ import traceback
 
 from PySide6.QtCore import QEvent, QObject, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QFont, QFontDatabase, QIcon, QKeySequence, QShortcut
-from PySide6.QtWidgets import (QAbstractSlider, QAbstractSpinBox, QApplication, QCheckBox, QComboBox, QDialog,
+from PySide6.QtWidgets import (QAbstractItemView, QAbstractSlider, QAbstractSpinBox, QApplication, QCheckBox, QComboBox, QDialog,
                                QDialogButtonBox, QFileDialog, QFormLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel,
                                QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMenu, QMessageBox, QPlainTextEdit,
                                QProgressBar, QPushButton, QScrollArea, QSplitter, QStackedWidget, QTabWidget, QToolButton,
@@ -21,10 +20,13 @@ from PySide6.QtWidgets import (QAbstractSlider, QAbstractSpinBox, QApplication, 
 from . import caps as C
 from . import plan as P
 from .cards import TrackCard, combo, dim, fill
+from .clips import ClipStrip
+from .desktop import Awake, notify
 from .formats import MAIN_CODECS, NORMAL_FORMATS, codec_name, encoder_label, family
+from .join import Clip, JoinError, join
 from .packages import advise
 from .picker import Choice, Picker
-from .probe import detect_crop, exact_time, human_size, human_time, parse_time, probe
+from .probe import detect_crop, exact_time, human_size, human_time, media_files, parse_time, probe
 from .runner import Cancelled, Runner
 from .timeline import Timeline
 
@@ -107,6 +109,7 @@ class Window(QMainWindow):
         self.caps = None
         self.items: list = []
         self.runner = self.active = None
+        self.awake = Awake()
         self.settling = False
         self.queue: list = []
         self.waiting = list(files)
@@ -125,11 +128,15 @@ class Window(QMainWindow):
         self.add_btn.clicked.connect(self.pick_files)
         self.remove_btn = QPushButton(QIcon.fromTheme("list-remove"), "Remove")
         self.remove_btn.clicked.connect(self.remove_current)
+        self.join_btn = QPushButton()
+        self.join_btn.setToolTip("Play files one after another as one file.\n"
+                                 "Select some with Ctrl or Shift, or join everything in the list.")
+        self.join_btn.clicked.connect(self.join)
         self.machine = QPushButton(QIcon.fromTheme("cpu"), "Checking this computer…")
         self.machine.setFlat(True)
         self.machine.setToolTip("What this computer can decode and encode")
         self.machine.clicked.connect(self.show_machine)
-        for w in (self.add_btn, self.remove_btn):
+        for w in (self.add_btn, self.remove_btn, self.join_btn):
             top.addWidget(w)
         top.addStretch(1)
         top.addWidget(self.machine)
@@ -165,7 +172,9 @@ class Window(QMainWindow):
         self.list = QListWidget()
         self.list.setMinimumWidth(200)
         self.list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.list.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.list.currentRowChanged.connect(lambda _: self.show_item())
+        self.list.itemSelectionChanged.connect(self.buttons)
         split.addWidget(self.list)
         split.addWidget(self._editor())
         split.setStretchFactor(1, 1)
@@ -189,9 +198,12 @@ class Window(QMainWindow):
         self.start_btn = QPushButton(QIcon.fromTheme("media-playback-start"), "Convert")
         self.start_btn.setDefault(True)
         self.start_btn.clicked.connect(self.start)
+        self.sample_btn = QPushButton("Try a sample")
+        self.sample_btn.setToolTip(f"Convert {P.SAMPLE} seconds from the middle and play them, to judge quality and size")
+        self.sample_btn.clicked.connect(self.sample)
         bottom.addWidget(self.info, 1)
         bottom.addWidget(self.total, 1)
-        for w in (self.pause_btn, self.stop_btn, self.start_btn):
+        for w in (self.pause_btn, self.stop_btn, self.sample_btn, self.start_btn):
             bottom.addWidget(w)
         outer.addLayout(bottom)
         QShortcut(QKeySequence.StandardKey.Open, self, self.pick_files)
@@ -250,12 +262,18 @@ class Window(QMainWindow):
         self.all_btn.clicked.connect(self.use_for_all)
         row.addWidget(self.all_btn)
         row.addStretch(1)
-        extra = QPushButton("Add tracks from another file")
-        extra.setToolTip("For example a subtitle file or another language")
+        extra = QPushButton("Add audio or subtitles")
+        extra.setToolTip("Tracks from another file that play along with this one, such as another language.\n"
+                         "To play files one after another, use Join at the top.")
         extra.clicked.connect(self.add_tracks)
         row.addWidget(extra)
         inner.addLayout(row)
 
+        self.strip = ClipStrip()
+        self.strip.changed.connect(self.rejoin)
+        self.strip.add.connect(self.add_clips)
+        self.strip.separate.connect(self.separate)
+        inner.addWidget(self.strip)
         self.scroll = QScrollArea(widgetResizable=True)
         self.scroll.setFrameShape(QScrollArea.Shape.NoFrame)
         inner.addWidget(self.scroll, 1)
@@ -368,7 +386,7 @@ class Window(QMainWindow):
             self.add(files)
 
     def show_machine(self):
-        if self.caps or not C.shutil.which("ffmpeg"):
+        if self.caps or not shutil.which("ffmpeg"):
             d = MachineDialog(self, self.caps)
             d.exec()
             if d.rescan and not self.runner:
@@ -390,15 +408,7 @@ class Window(QMainWindow):
         if not self.caps:
             self.waiting += paths
             return
-        found = []
-        for p in paths:
-            if os.path.isdir(p):
-                for base, dirs, names in os.walk(p):
-                    dirs.sort()
-                    found += [os.path.join(base, n) for n in sorted(names)
-                              if (mimetypes.guess_type(n)[0] or "").split("/")[0] in ("video", "audio")]
-            else:
-                found.append(p)
+        found = media_files(paths)
         if not found:
             return
 
@@ -420,26 +430,103 @@ class Window(QMainWindow):
                 if "video" in kinds and not still:
                     # The other common box, so the first suggestion already does something useful.
                     cid = "mp4" if not media.path.lower().endswith((".mp4", ".m4v")) else "mkv"
-                it = Item(P.new_plan(self.caps, media, self.caps.container(cid)))
-                self.items.append(it)
-                self.list.addItem(it.row)
-                self.list.setItemWidget(it.row, it.widget)
+                self.place(Item(P.new_plan(self.caps, media, self.caps.container(cid))), len(self.items))
             if r[0]:
                 self.pages.setCurrentIndex(2)
-                self.list.setCurrentRow(first)
+                self.list.setCurrentRow(first)  # selects only this one
             self.buttons()
             if r[1]:
                 QMessageBox.warning(self, "Some files were not added", "\n".join(r[1][:12]))
         Worker(load, loaded)
 
-    def remove_current(self):
-        i = self.list.currentRow()
-        if i < 0 or self.items[i] is self.active:
-            return
-        it = self.items.pop(i)
+    def place(self, it, at):
+        self.items.insert(at, it)
+        self.list.insertItem(at, it.row)
+        self.list.setItemWidget(it.row, it.widget)
+
+    def take(self, it):
+        i = self.items.index(it)
+        self.items.pop(i)
         if it in self.queue:
             self.queue.remove(it)
         self.list.takeItem(i)
+        return i
+
+    def chosen(self):
+        """The selected files, in the order of the list."""
+        return [i for i in self.items if i.row.isSelected()]
+
+    # ---- joining -------------------------------------------------------------------
+    def join(self):
+        chosen = self.chosen()
+        items = chosen if len(chosen) > 1 else list(self.items)
+        clips = []
+        for i in items:
+            p = i.plan
+            clips += p.media.clips or [Clip(p.media, p.start or 0, p.end, p)]
+        try:
+            media = join(clips)
+        except JoinError as e:
+            QMessageBox.information(self, "These cannot be joined", str(e))
+            return
+        ext = os.path.splitext(media.path)[1].lower().lstrip(".")
+        cid = {"m4v": "mp4", "mts": "ts", "m2ts": "ts"}.get(ext, ext)
+        if not self.caps.d["mux"].get(cid):
+            cid = "mkv" if any(s.type == "video" for s in media.streams) else "m4a"
+        it = Item(P.new_plan(self.caps, media, self.caps.container(cid)))
+        it.plan.out_dir = items[0].plan.out_dir
+        at = min([self.take(i) for i in items])
+        self.place(it, at)
+        self.list.setCurrentRow(at)
+        self.show_item()
+        self.buttons()
+
+    def rejoin(self, clips):
+        it = self.item()
+        if len(clips) < 2:
+            return self.separate(clips)
+        try:
+            media = join(clips)
+        except JoinError as e:
+            QMessageBox.information(self, "These cannot be joined", str(e))
+            self.show_item()
+            return
+        old = it.plan
+        new = P.new_plan(self.caps, media, old.container)
+        P.copy_settings(self.caps, old, new)
+        new.tracks += [t for t in old.tracks if t.media is not old.media]  # subtitles that were added
+        new.out_dir, new.out_name = old.out_dir, old.out_name
+        it.plan, it.result = new, None
+        it.title.setText(media.name)
+        it.set("ready")
+        self.show_item()
+
+    def add_clips(self):
+        it = self.item()
+        paths, _ = QFileDialog.getOpenFileNames(self, "Add clips", os.path.dirname(it.plan.media.clips[-1].media.path))
+        if paths:
+            def loaded(media):
+                if it is self.item():
+                    self.rejoin(it.plan.media.clips + [Clip(m) for m in media])
+            Worker(lambda: [probe(p) for p in paths], loaded,
+                   lambda e: QMessageBox.warning(self, "Cannot read this file", str(e)))
+
+    def separate(self, clips=None):
+        it = self.item()
+        clips = it.plan.media.clips if clips is None else clips
+        at = self.take(it)
+        for i, c in enumerate(clips):
+            self.place(Item(c.plan or P.new_plan(self.caps, c.media, it.plan.container)), at + i)
+        self.list.setCurrentRow(at)
+        self.show_item()
+        self.buttons()
+
+    def remove_current(self):
+        gone = [i for i in self.chosen() or [self.item()] if i and i is not self.active]
+        if not gone:
+            return
+        for it in gone:
+            self.take(it)
         if not self.items:
             self.pages.setCurrentIndex(1)
         self.show_item()
@@ -467,6 +554,10 @@ class Window(QMainWindow):
             groups += group
         self.format.set_choices(groups, p.container.id)
         self.all_btn.setVisible(len(self.items) > 1)
+        self.strip.setVisible(bool(p.media.clips))
+        if p.media.clips:
+            self.strip.show_media(p.media)
+        self.no_encode.setEnabled(not p.media.mixed)
         self.name.setText(p.out_name)
         self.show_times(p)
         self.timeline.setVisible(bool(p.media.duration) and any(s.type in ("video", "audio") for s in p.media.streams))
@@ -484,6 +575,7 @@ class Window(QMainWindow):
             card = TrackCard(self.caps, p, t)
             card.changed.connect(self.touched)
             card.want_crop.connect(self.find_crop)
+            card.want_twin.connect(self.twin)
             box.addWidget(card)
         box.addStretch(1)
         self.scroll.setWidget(page)
@@ -556,7 +648,10 @@ class Window(QMainWindow):
             text = "\n".join(shlex.join(["file:" + job.output if a == "file:" + job.temp else a for a in cmd])
                              for _, cmd in job.commands)
             for i, m in enumerate(p.files):
-                text = text.replace(f"{work}/in{i}", shlex.quote(m.path))
+                for k, c in enumerate(m.clips):
+                    text = text.replace(f"{work}/clip{i}_{k}_", shlex.quote(c.media.path))
+                text = text.replace(f"{work}/in{i}", "clips.txt" if m.clips else shlex.quote(m.path))
+            text = text.replace(f"{work}/first", shlex.quote(p.media.path)).replace(f"{work}/", "")
             self.command.setPlainText(text)
             self.warn.setText("\n".join(warnings))
         except P.PlanError as e:
@@ -627,16 +722,30 @@ class Window(QMainWindow):
 
     def add_tracks(self):
         it = self.item()
-        path, _ = QFileDialog.getOpenFileName(self, "Add tracks from another file", os.path.dirname(it.plan.media.path))
+        path, _ = QFileDialog.getOpenFileName(self, "Add audio or subtitles", os.path.dirname(it.plan.media.path))
         if not path:
             return
 
         def loaded(media):
-            it.plan.tracks += [P.Track(media, s, deinterlace=s.interlaced) for s in media.streams]
+            have = {t.type for t in it.plan.tracks}  # their defaults stay the defaults
+            for s in media.streams:
+                t = P.Track(media, s, deinterlace=s.interlaced, default=False if s.type in have else None)
+                if s.type == "video" and "video" in have:
+                    t.action, t.auto, t.note = "drop", False, "Only the sound and subtitles are added"
+                it.plan.tracks.append(t)
             P.autofit(self.caps, it.plan)
             self.touched()
             self.show_item()
         Worker(lambda: probe(path), loaded, lambda e: QMessageBox.warning(self, "Cannot read this file", str(e)))
+
+    def twin(self, card):
+        p = self.item().plan
+        if card.t.duplicate:
+            p.tracks = [t for t in p.tracks if t is not card.t]
+        else:
+            P.add_duplicate(self.caps, p, card.t)
+        self.touched()
+        QTimer.singleShot(0, self.show_item)  # not while the button that was clicked is still busy
 
     def find_crop(self, card):
         t = card.t
@@ -673,10 +782,16 @@ class Window(QMainWindow):
         self.start_btn.setText(f"Convert {n} files" if n > 1 else "Convert")
         self.start_btn.setVisible(not busy)
         self.start_btn.setEnabled(bool(ready) and bool(self.caps))
+        it = self.item()
+        self.sample_btn.setVisible(not busy and bool(it) and P.can_sample(it.plan))
         self.pause_btn.setVisible(busy)
         self.stop_btn.setVisible(busy)
         self.stop_btn.setEnabled(busy and not self.runner.cancelled)
         self.total.setVisible(busy)
+        chosen = len(self.chosen())
+        self.join_btn.setText(f"Join {chosen} files" if chosen > 1 else f"Join all {len(self.items)} files")
+        self.join_btn.setVisible(len(self.items) > 1)
+        self.join_btn.setEnabled(not busy and bool(self.caps))
         self.remove_btn.setEnabled(bool(self.items) and self.item() is not self.active)
 
     def start(self):
@@ -692,6 +807,7 @@ class Window(QMainWindow):
         self.next()
 
     def next(self):
+        stopped = self.runner is not None and self.runner.cancelled
         self.runner = self.active = None
         if not self.queue:
             done = [i for i in self.items if i.state == "done"]
@@ -701,27 +817,13 @@ class Window(QMainWindow):
             self.pause_btn.setChecked(False)
             self.show_item()
             self.buttons()
+            self.awake.hold(False)
             QApplication.alert(self)
+            if not stopped and not self.isActiveWindow():
+                notify("Finished converting", self.info.text())
             return
         it = self.active = self.queue.pop(0)
         it.result = None
-        it.set("working")
-        self.runner = Runner(self.caps, it.plan)
-
-        def work(emit):
-            self.runner.report = emit
-            return self.runner.run()
-
-        def step(p):
-            if self.active is not it:
-                return
-            for bar in (it.bar, self.total):
-                bar.setMaximum(0 if p.fraction < 0 else 1000)
-                bar.setValue(int(p.fraction * 1000))
-            bits = [p.step, f"{p.fraction:.0%}" if p.fraction >= 0 else "", f"{p.speed:.3g}× speed" if p.speed else "",
-                    f"{human_time(p.eta)} left" if p.eta >= 0 else "",
-                    f"about {human_size(p.size / p.fraction)}" if p.fraction > 0.05 and p.size else ""]
-            self.info.setText(" · ".join(b for b in bits if b))
 
         def done(r):
             it.result = r
@@ -736,13 +838,63 @@ class Window(QMainWindow):
                 it.set("failed", str(e) or type(e).__name__, getattr(e, "log", "") or
                        "".join(traceback.format_exception(e)))
             self.next()
+        self.launch(it, it.plan, done, failed)
+
+    def launch(self, it, plan, done, failed):
+        it.set("working")
+        runner = self.runner = Runner(self.caps, plan)
+        self.awake.hold(True)
+
+        def work(emit):
+            runner.report = emit
+            return runner.run()
+
+        def step(p):
+            if self.active is not it:
+                return
+            for bar in (it.bar, self.total):
+                bar.setMaximum(0 if p.fraction < 0 else 1000)
+                bar.setValue(int(p.fraction * 1000))
+            bits = [p.step, f"{p.fraction:.0%}" if p.fraction >= 0 else "", f"{p.speed:.3g}× speed" if p.speed else "",
+                    f"{human_time(p.eta)} left" if p.eta >= 0 else "",
+                    f"about {human_size(p.size / p.fraction)}" if p.fraction > 0.05 and p.size else ""]
+            self.info.setText(" · ".join(b for b in bits if b))
         Worker(work, done, failed, step)
         self.show_item()
         self.buttons()
 
+    def sample(self):
+        it = self.item()
+        try:
+            P.check(self.caps, it.plan)
+        except P.PlanError as e:
+            self.info.setText(str(e))
+            return
+        folder = os.path.join(self.preview_dir.name, "sample")
+        shutil.rmtree(folder, ignore_errors=True)  # only the latest one is kept, until the app closes
+        plan = P.sample_plan(it.plan, folder)
+        before = it.state, it.text, it.detail
+
+        def over(text):
+            self.runner = self.active = None
+            self.awake.hold(False)
+            self.pause_btn.setChecked(False)
+            it.set(*before)
+            self.show_item()
+            self.buttons()
+            self.info.setText(text)
+
+        def done(r):
+            whole = r.size / plan.duration * it.plan.duration
+            over(" · ".join([f"Sample: {human_size(r.size)}. The whole file would be about {human_size(whole)}", *r.warnings]))
+            self.open(r.output)
+        self.active = it
+        self.launch(it, plan, done, lambda e: over("Sample stopped" if isinstance(e, Cancelled) else f"Sample failed: {e}"))
+
     def pause(self, on):
         if self.runner:
             self.runner.pause(on)
+            self.awake.hold(not on)
         self.pause_btn.setText("Continue" if on else "Pause")
 
     def stop(self):
@@ -761,6 +913,7 @@ class Window(QMainWindow):
             self.stop()
             if self.runner:
                 self.runner.finished.wait(20)
+        self.awake.hold(False)
         self.preview_dir.cleanup()
         e.accept()
 
@@ -842,35 +995,13 @@ class MachineDialog(QDialog):
         return w
 
 
-def print_scan() -> int:
-    caps = C.cached() or C.scan()
-    print(caps.d["version"], f"\nGPU: {caps.gpu_name() or 'none'}\n")
-    for kind, title in (("video", "Video"), ("audio", "Audio"), ("subtitle", "Subtitles")):
-        print(title)
-        for c in caps.codecs(kind):
-            print(f"  {codec_name(c):32} {', '.join(caps.encoders(c))}")
-    print("GPU decoding")
-    for fam, works in caps.d["decode"].items():
-        if works:
-            print(f"  {fam:8} {', '.join(sorted(works))}")
-    for a in advise(caps):
-        print(f"\n[{a.level}] {a.title}: {a.why}\n  {a.command}")
-    return 0
-
-
-def main() -> int:
-    ap = argparse.ArgumentParser(prog="transcode-everything", description="Convert anything to anything.")
-    ap.add_argument("files", nargs="*")
-    ap.add_argument("--scan", action="store_true", help="print what this computer can do, then exit")
-    args = ap.parse_args()
-    if args.scan:
-        return print_scan()
+def window(files) -> int:
     app = QApplication(sys.argv[:1])
     app.setApplicationName("Transcode Everything")
     app.setDesktopFileName("transcode-everything")
     app.setWindowIcon(QIcon.fromTheme("video-x-generic"))
     wheel = NoWheel(app)
     app.installEventFilter(wheel)
-    w = Window([os.path.abspath(f) for f in args.files])
+    w = Window([os.path.abspath(f) for f in files])
     w.show()
     return app.exec()

@@ -24,7 +24,7 @@ CODEC_NAMES = {
     "amr_wb": "AMR wideband",
     "subrip": "SRT", "ass": "ASS / SSA", "mov_text": "MP4 text", "webvtt": "WebVTT", "ttml": "TTML", "text": "Plain text",
     "hdmv_pgs_subtitle": "Blu-ray (PGS) image", "dvd_subtitle": "DVD (VobSub) image", "dvb_subtitle": "DVB image",
-    "xsub": "DivX image",
+    "xsub": "DivX image", "mixed": "Mixed clips",
 }
 
 

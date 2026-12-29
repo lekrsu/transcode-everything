@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import mimetypes
 import os
 import re
 from dataclasses import dataclass, field
@@ -75,10 +76,31 @@ class Media:
     streams: list
     chapters: int = 0
     first: float = 0  # timestamp the file starts at; all other times count from here
+    charset: str = ""  # text encoding of a subtitle file that is not Unicode
+    clips: list = field(default_factory=list)  # for joined files, see join.py; path is then the first one's
+    why: list = field(default_factory=list)  # why the clips have to be converted
 
     @property
     def name(self) -> str:
-        return os.path.basename(self.path)
+        return self.format if self.clips else os.path.basename(self.path)
+
+    @property
+    def mixed(self) -> bool:
+        return bool(self.why)
+
+    @property
+    def key(self):
+        return tuple((c.media.path, c.start, c.stop) for c in self.clips) or self.path
+
+    def at(self, stream: Stream, t: float) -> tuple:
+        """The real file, track and time behind a moment, which only differ for joined files."""
+        for i, c in enumerate(self.clips):
+            if t < c.length or i == len(self.clips) - 1:
+                own = [s for s in c.media.streams if s.type == stream.type]
+                same = own[0] if self.mixed else next(s for s in c.media.streams if s.index == stream.index)
+                return c.media, same, min(c.start + t, c.stop)
+            t -= c.length
+        return self, stream, t
 
     def describe(self) -> str:
         bits = [self.format]
@@ -129,6 +151,63 @@ def parse_time(text: str) -> float | None:
     return total
 
 
+CHARSETS = [("cp1252", "Western European"), ("cp1250", "Central European"), ("cp1251", "Cyrillic"), ("koi8_r", "Cyrillic (KOI8-R)"),
+            ("cp1253", "Greek"), ("cp1254", "Turkish"), ("cp1255", "Hebrew"), ("cp1256", "Arabic"), ("cp1257", "Baltic"),
+            ("cp1258", "Vietnamese"), ("cp874", "Thai"), ("gb18030", "Chinese, simplified"), ("big5", "Chinese, traditional"),
+            ("shift_jis", "Japanese"), ("cp949", "Korean")]
+
+
+def guess_charset(data: bytes) -> str:
+    """'' for Unicode, which FFmpeg reads by itself, else a guess the user can change."""
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return ""
+    try:
+        data.decode("utf-8")
+        return ""
+    except UnicodeDecodeError:
+        pass
+    # Accents are rare in Latin text. When most letters are not ASCII it is another script.
+    high, low = sum(b > 0xBF for b in data), len(re.findall(rb"[A-Za-z]", data))
+    return "cp1251" if high > low else "cp1252"
+
+
+SUBTITLE_FILES = {".srt", ".ass", ".ssa", ".vtt", ".sup", ".sub", ".idx"}
+
+
+def media_files(paths: list) -> list:
+    """Replace folders by the media files in them. Files that were named are always kept."""
+    found = []
+    for p in paths:
+        if not os.path.isdir(p):
+            found.append(p)
+            continue
+        for base, dirs, names in os.walk(p):
+            dirs.sort()
+            kinds = {n: _file_kind(os.path.join(base, n)) for n in sorted(names) if not n.startswith(".")}
+            for n, kind in kinds.items():
+                stem = os.path.splitext(n)[0]
+                cover = kind == "image" and stem.lower() in ("cover", "folder", "front") and "audio" in kinds.values()
+                pair = n.lower().endswith(".sub") and {stem + ".idx", stem + ".IDX"} & kinds.keys()  # read through the .idx
+                if kind and not cover and not pair:
+                    found.append(os.path.join(base, n))
+    return found
+
+
+def _file_kind(path: str) -> str:
+    ext = os.path.splitext(path)[1].lower()
+    if ext in SUBTITLE_FILES:
+        return "subtitle"
+    if ext in (".ts", ".mts", ".m2ts"):  # .ts is also TypeScript
+        try:
+            with open(path, "rb") as f:
+                head = f.read(5)
+        except OSError:
+            return ""
+        return "video" if head[:1] == b"G" or head[4:] == b"G" else ""
+    kind = mimetypes.guess_type(path)[0] or ""
+    return kind.split("/")[0] if kind.startswith(("video/", "audio/", "image/")) and "svg" not in kind else ""
+
+
 def _int(v) -> int:
     try:
         return int(float(v))
@@ -152,7 +231,7 @@ def _depth(s: dict) -> int:
 
 def probe(path: str) -> Media:
     # "file:" keeps names such as "a:b.mkv" from being read as a protocol.
-    ok, out, err = run(["ffprobe", "-v", "error", "-show_format", "-show_streams", "-show_chapters", "-of", "json",
+    ok, out, err = run(["ffprobe", "-v", "error", "-show_format", "-show_streams", "-show_chapters", "-show_data_hash", "md5", "-of", "json",
                         "file:" + path], timeout=60)
     try:
         data = json.loads(out)
@@ -197,12 +276,20 @@ def probe(path: str) -> Media:
     if len(video) == 1 and not video[0].bitrate and duration:
         rest = sum(s.bitrate for s in streams)
         video[0].bitrate = max(0, _int(fmt.get("bit_rate")) - rest)
+    charset = ""
+    if all(s.type == "subtitle" and not s.bitmap for s in streams) and size < 50_000_000:
+        with open(path, "rb") as f:
+            charset = guess_charset(f.read())
     return Media(path, names.get(fmt["format_name"], fmt["format_name"].split(",")[0].upper()), duration, size,
-                 _int(fmt.get("bit_rate")), streams, len(data.get("chapters", [])), float(fmt.get("start_time") or 0))
+                 _int(fmt.get("bit_rate")), streams, len(data.get("chapters", [])), float(fmt.get("start_time") or 0), charset)
 
 
 def keyframe_before(media: Media, stream: Stream, at: float) -> float | None:
     """The last point at or before `at` where this video can be cut without converting it."""
+    if media.clips:
+        real, own, local = media.at(stream, at)
+        found = keyframe_before(real, own, local)
+        return None if found is None else max(0.0, at - local + found)
     target = at + media.first
     # Reading starts near the wanted time, so this is quick in huge files too. Some formats land
     # after the keyframe, or have them far apart; then look further back.
@@ -229,8 +316,9 @@ def detect_crop(media: Media, stream: Stream) -> str:
     """Find black bars. Returns 'w:h:x:y', or '' when there are none."""
     areas = []
     for f in (0.15, 0.35, 0.5, 0.65, 0.85):
-        _, _, err = run(["ffmpeg", "-hide_banner", "-nostdin", "-ss", f"{media.duration * f:.2f}", "-i",
-                         "file:" + media.path, "-map", f"0:{stream.index}", "-frames:v", "12", "-vf",
+        real, own, at = media.at(stream, media.duration * f)
+        _, _, err = run(["ffmpeg", "-hide_banner", "-nostdin", "-ss", f"{at:.2f}", "-i",
+                         "file:" + real.path, "-map", f"0:{own.index}", "-frames:v", "12", "-vf",
                          "cropdetect=limit=0.1:round=2:reset=0", "-f", "null", "-"], timeout=60)
         found = re.findall(r"crop=(\d+):(\d+):(\d+):(\d+)", err)
         if found:

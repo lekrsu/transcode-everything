@@ -1,12 +1,13 @@
 """End to end: every test really converts a file and reads the result."""
 import os
+import shutil
 import subprocess
 
 import pytest
 
 from transcode_everything import plan as P
 from transcode_everything.formats import family
-from transcode_everything.probe import exact_time, parse_time, probe
+from transcode_everything.probe import exact_time, guess_charset, media_files, parse_time, probe
 from transcode_everything.runner import JobError, Runner, verify
 
 
@@ -315,3 +316,156 @@ def test_black_bars(caps, tmp_path):
 
 def test_families():
     assert family("hevc_vaapi") == "vaapi" and family("prores_ks_vulkan") == "vulkan" and family("libx264") == ""
+
+
+def test_only_one_default_track(caps, clips, tmp_path):
+    subprocess.run(["ffmpeg", "-v", "error", "-i", clips / "movie.mkv", "-map", "0:v", "-map", "0:a", "-c", "copy",
+                    "-disposition:a:0", "default+hearing_impaired", "-disposition:a:1", "0", tmp_path / "in.mkv"], check=True)
+    p = make(caps, tmp_path / "in.mkv", "mkv", tmp_path)
+    P.set_default(p, [t for t in p.tracks if t.type == "audio"][1], True)
+    a = of(go(caps, p), "audio")
+    assert [s.default for s in a] == [False, True] and a[0].raw["disposition"]["hearing_impaired"]
+
+
+LINE = "Blåbærgrød på øen"
+
+
+@pytest.mark.parametrize("cid", ["srt", "vtt", "mkv"])
+def test_old_subtitle_encodings(caps, clips, tmp_path, cid):
+    f = tmp_path / "old.srt"
+    f.write_bytes(f"1\n00:00:00,000 --> 00:00:02,000\n{LINE}\n".encode("cp1252"))
+    p = make(caps, clips / "av1.webm" if cid == "mkv" else f, cid, tmp_path)
+    if cid == "mkv":  # added to a video, copied and not converted
+        m = probe(str(f))
+        p.tracks += [P.Track(m, s) for s in m.streams]
+        P.autofit(caps, p)
+    assert "Western European" in P.check(caps, p)[0]
+    out = go(caps, p).path
+    text = subprocess.run(["ffmpeg", "-v", "error", "-i", out, "-f", "srt", "-"], capture_output=True, check=True).stdout
+    assert LINE in text.decode()
+
+
+def test_guess_charset():
+    word = "Привет, как дела"
+    assert [guess_charset(x) for x in (LINE.encode(), LINE.encode("cp1252"), word.encode("cp1251"), word.encode("utf-16"))] \
+        == ["", "cp1252", "cp1251", ""]
+
+
+def test_deinterlace_keeps_the_frame_rate(caps, tmp_path):
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=640x360:r=25:d=2", "-vf", "setfield=tff",
+                    "-c:v", "libx264", "-flags", "+ildct+ilme", "-x264opts", "tff=1", tmp_path / "in.mkv"], check=True)
+    for smooth, fps in ((False, 25), (True, 50)):
+        p = make(caps, tmp_path / "in.mkv", "mkv", tmp_path, codec="h264", smooth=smooth)
+        assert p.tracks[0].deinterlace and of(go(caps, p), "video")[0].fps == fps
+
+
+def test_folders(tmp_path):
+    for n in ("a.mkv", "b.jpg", "c.srt", "d.ass", "e.sub", "e.idx", "notes.txt", ".hidden.mkv", "music/x.mp3", "music/cover.jpg"):
+        (tmp_path / n).parent.mkdir(exist_ok=True)
+        (tmp_path / n).write_text("x")
+    (tmp_path / "code.ts").write_text("let a = 1")
+    (tmp_path / "tv.ts").write_bytes(b"G" + bytes(187))
+    got = [os.path.relpath(f, tmp_path) for f in media_files([str(tmp_path)])]
+    assert got == ["a.mkv", "b.jpg", "c.srt", "d.ass", "e.idx", "tv.ts", "music/x.mp3"]
+
+
+def test_sizes_never_enlarge(caps, clips, tmp_path):
+    for enc in caps.encoders("h264"):
+        for src, res, size in (("movie.mkv", "1080", (640, 360)), ("odd.mkv", "1080", (640, 360)), ("movie.mkv", "1280x720", (1280, 720))):
+            v = of(go(caps, make(caps, clips / src, "mkv", tmp_path, codec="h264", encoder=enc, resolution=res)), "video")[0]
+            assert (v.width, v.height) == size, (enc, src, res)
+    with pytest.raises(P.PlanError, match="not a size"):
+        P.check(caps, make(caps, clips / "movie.mkv", "mkv", tmp_path, codec="h264", resolution="1280x"))
+
+
+def test_track_twice(caps, clips, tmp_path):
+    p = make(caps, clips / "movie.mkv", "mkv", tmp_path)
+    P.add_duplicate(caps, p, next(t for t in p.tracks if t.type == "audio"))
+    twin = next(t for t in p.tracks if t.duplicate)
+    P.set_codec(caps, twin, "aac")
+    twin.auto, twin.channels = False, 2
+    other = make(caps, clips / "movie.mkv", "mp4", tmp_path)
+    P.copy_settings(caps, p, other)
+    P.copy_settings(caps, p, other)  # again: no pile of copies
+    for x in (p, other):
+        assert [(s.codec, s.channels) for s in of(go(caps, x), "audio")] == [("ac3", 6), ("aac", 2), ("opus", 1)]
+    P.apply_goal(caps, p, "compatible")
+    assert len([t for t in p.tracks if t.type == "audio"]) == 2
+
+
+def test_sample(caps, tmp_path):
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=320x180:r=10:d=60", "-c:v", "libx264", "-g", "20",
+                    tmp_path / "long.mkv"], check=True)
+    for kw in ({}, {"codec": "h264"}, {"codec": "h264", "rate_mode": "size", "size_mb": 6}):
+        p = make(caps, tmp_path / "long.mkv", "mkv", tmp_path, **kw)
+        s = P.sample_plan(p, str(tmp_path / "sample"))
+        r = Runner(caps, s).run()
+        assert P.can_sample(p) and r.warnings == [] and abs(probe(r.output).duration - 20) < 2.2
+        assert p.start is None and s.start == 20
+    assert 1e6 < r.size < 2.6e6
+
+
+def cli(*args):
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    return subprocess.run([os.path.join(root, "transcode-everything"), *map(str, args)], capture_output=True, text=True, timeout=90)
+
+
+def test_command_line(caps, clips, tmp_path):
+    r = cli("--to", "mkv", "--video", "x264", "--audio", "opus", "--resolution", "180p", "--quality", 30, "--end", 2,
+            "--out", tmp_path / "new", clips / "movie.mkv")
+    assert r.returncode == 0, r.stderr
+    m = probe(r.stdout.strip())
+    assert (m.streams[0].codec, m.streams[0].height) == ("h264", 180) and {s.codec for s in of(m, "audio")} == {"opus"}
+    assert abs(m.duration - 2) < 0.2 and os.path.dirname(m.path) == str(tmp_path / "new")
+    r = cli("--preset", "audio", "--out", tmp_path, clips / "song.flac", clips / "missing.mkv")
+    assert r.returncode == 1 and "missing.mkv" in r.stderr and probe(r.stdout.strip()).streams[0].codec in ("aac", "alac")
+    for bad, why in ((("--to", "nope"), "Unknown format"), (("--video", "av1"), "needs --to"), (("--to", "mkv", "--quality", "5"), "is copied"),
+                     (("--to", "mkv", "--video", "zzz"), "No working"), (("--to", "mkv", "--start", "abc"), "not a time")):
+        r = cli(*bad, "--out", tmp_path, clips / "movie.mkv")
+        assert r.returncode and why in r.stderr and "Traceback" not in r.stderr, r.stderr
+
+
+def test_command_line_stops_cleanly(caps, clips, tmp_path):
+    import signal
+    import time
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        p = subprocess.Popen([os.path.join(root, "transcode-everything"), "--to", "mkv", "--video", "libaom-av1", "--resolution", "3840x2160",
+                              "--out", str(tmp_path), str(clips / "movie.mkv")], stderr=subprocess.PIPE, text=True)
+        end = time.time() + 20
+        while not os.listdir(tmp_path) and time.time() < end:
+            time.sleep(0.05)
+        assert os.listdir(tmp_path)
+        p.send_signal(sig)
+        assert p.wait(10) == 130 and os.listdir(tmp_path) == []
+
+
+def test_awake():
+    if not shutil.which("systemd-inhibit"):
+        pytest.skip("needs systemd")
+    import time
+    from transcode_everything.desktop import Awake
+
+    def held():
+        return "Transcode Everything" in subprocess.run(["systemd-inhibit", "--list"], capture_output=True, text=True).stdout
+    if held():
+        pytest.skip("the app is converting something")
+    a = Awake()
+    a.hold(True)
+    end = time.time() + 5
+    while not held() and time.time() < end:
+        time.sleep(0.05)
+    assert held()
+    a.hold(False)
+    assert not held()
+
+
+def test_copied_sound_starts_with_the_picture(caps, tmp_path):
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=320x180:r=25:d=8", "-f", "lavfi", "-i", "sine=d=8", "-c:v",
+                    "libx264", "-g", "250", "-c:a", "aac", tmp_path / "in.mkv"], check=True)
+    for cid in ("mkv", "mp4"):
+        p = make(caps, tmp_path / "in.mkv", cid, tmp_path, codec="h264")
+        p.start, p.end = 5, 7
+        assert [t.action for t in p.tracks] == ["encode", "copy"]
+        m = go(caps, p)
+        assert abs(m.duration - 2) < 0.1 and all(abs(float(s.raw["start_time"])) < 0.06 for s in m.streams), cid

@@ -10,6 +10,7 @@ from . import plan as P
 from .caps import Caps
 from .formats import LOSSLESS_AUDIO, MAIN_CODECS, NORMAL_CODECS, codec_name, encoder_label, family, knobs
 from .picker import Choice, Picker
+from .probe import CHARSETS
 
 KIND = {"video": "Video", "audio": "Audio", "subtitle": "Subtitles", "cover": "Cover art", "attachment": "Attachment",
         "data": "Data"}
@@ -51,6 +52,7 @@ def dim(label: QLabel) -> QLabel:
 class TrackCard(QFrame):
     changed = Signal()
     want_crop = Signal(object)
+    want_twin = Signal(object)  # use this track twice, or stop doing so
 
     def __init__(self, caps: Caps, plan: P.Plan, track: P.Track):
         super().__init__()
@@ -70,6 +72,7 @@ class TrackCard(QFrame):
         now.setWordWrap(True)
         name.addWidget(now)
         about = [x for x in (s.lang, s.title, "default" if s.default else "", "forced" if s.forced else "",
+                             "used again" if track.duplicate else "",
                              f"from {track.media.name}" if track.media is not plan.media else "") if x]
         if about:
             name.addWidget(dim(QLabel(" · ".join(about))))
@@ -158,7 +161,9 @@ class TrackCard(QFrame):
             self._video()
         elif encode and self.t.type == "audio":
             self._audio()
-        keep = self.t.action in ("copy", "encode")
+        self.default_box = None
+        # Burned-in subtitles have one option left: how to read the letters.
+        keep = self.t.action in ("copy", "encode") or self.t.action == "burn" and bool(self.t.media.charset)
         self.gear.setEnabled(keep)
         self.more.setVisible(keep and self.gear.isChecked())
         if keep and self.t.type in ("video", "audio", "subtitle"):
@@ -278,11 +283,22 @@ class TrackCard(QFrame):
             e.textEdited.connect(lambda v: self._set(**{attr: v}))
             return add(label, e)
 
+        if t.media.charset:
+            cs = combo([(k, f"{name} ({k})") for k, name in CHARSETS], t.media.charset, "Change this if letters look wrong")
+
+            def read_as():
+                t.media.charset = cs.currentData()
+                self.changed.emit()
+            cs.currentIndexChanged.connect(read_as)
+            add("Text encoding", cs)
+        if t.action == "burn":
+            return
         if t.action == "encode" and t.type == "video":
             short = min(s.width, s.height)
             choose("Size", "resolution", [("", f"Same as source ({s.width}×{s.height})")] + [
-                (str(h), f"{h}p") for h in (4320, 2160, 1440, 1080, 720, 576, 480, 360) if h != short],
-                "You can also type an exact size, such as 1280x720", editable=True)
+                (str(h), f"{h}p" if h < short else f"{h}p (already smaller)")
+                for h in (4320, 2160, 1440, 1080, 720, 576, 480, 360) if h < short or str(h) == t.resolution],
+                "These never enlarge the picture. To enlarge it, type an exact size such as 1920x1080", editable=True)
             choose("Frame rate", "fps", [("", f"Same as source ({s.fps:.5g})")] + [
                 (f, l) for f, l in (("24000/1001", "23.976"), ("24", "24"), ("25", "25"), ("30000/1001", "29.97"),
                                     ("30", "30"), ("50", "50"), ("60", "60"))], editable=True)
@@ -309,6 +325,13 @@ class TrackCard(QFrame):
             de.setChecked(t.deinterlace)
             de.toggled.connect(lambda v: self._set(deinterlace=v))
             form.addRow("", de)
+            sm = QCheckBox(f"Smoother motion: {s.fps * 2:.5g} instead of {s.fps:.5g} frames per second")
+            sm.setChecked(t.smooth)
+            sm.setEnabled(t.deinterlace)
+            sm.setToolTip("Makes a full picture of each half picture. The file gets larger.")
+            sm.toggled.connect(lambda v: self._set(smooth=v))
+            de.toggled.connect(sm.setEnabled)
+            form.addRow("", sm)
         if t.action == "encode" and t.type == "audio":
             choose("Sample rate", "rate", [(0, "Automatic")] + [(r, f"{r / 1000:g} kHz") for r in
                                                                (22050, 32000, 44100, 48000, 88200, 96000, 192000)])
@@ -319,10 +342,24 @@ class TrackCard(QFrame):
         line("Title", "title", value=s.title if t.title is None else t.title)
         d = QCheckBox("Play this track by default")
         d.setChecked(s.default if t.default is None else t.default)
-        d.toggled.connect(lambda v: self._set(default=v))
+        d.toggled.connect(self._default)
+        self.default_box = d
         form.addRow("", d)
         if t.action == "encode":
             line("Extra FFmpeg options", "extra", "For this track only, such as -tune film")
+        twin = QPushButton("Remove this copy" if t.duplicate else "Use this track twice")
+        twin.setToolTip("For example to keep the original sound and add a stereo AAC version")
+        twin.clicked.connect(lambda: self.want_twin.emit(self))
+        form.addRow("", twin)
+
+    def _default(self, on):
+        P.set_default(self.plan, self.t, on)
+        for card in self.parentWidget().findChildren(TrackCard) if on else []:
+            if card is not self and card.t.type == self.t.type and card.default_box:
+                card.default_box.blockSignals(True)
+                card.default_box.setChecked(False)
+                card.default_box.blockSignals(False)
+        self._set()
 
 
 def quality_text(k, v) -> str:

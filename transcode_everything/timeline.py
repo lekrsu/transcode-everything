@@ -26,9 +26,25 @@ def grab(args: list, timeout=60) -> QImage:
 
 
 def picture(media: Media, stream, at: float, height: int, quick=False) -> QImage:
+    media, stream, at = media.at(stream, at)
     near = ["-skip_frame", "nokey", "-noaccurate_seek"] if quick else []
     return grab([*near, "-ss", f"{at:.3f}", "-i", "file:" + media.path, "-map", f"0:{stream.index}", "-vf",
                  f"scale=-2:{height}"])
+
+
+def wave(media: Media) -> QImage:
+    parts = [(c.media, ["-ss", f"{c.start:.3f}", "-t", f"{c.length:.3f}"], c.length) for c in media.clips]
+    out = QImage(1200, 100, QImage.Format.Format_ARGB32_Premultiplied)
+    out.fill(Qt.GlobalColor.transparent)
+    p, x = QPainter(out), 0.0
+    for m, cut, length in parts or [(media, [], media.duration)]:
+        w = 1200 * length / media.duration
+        p.drawImage(QRectF(x, 0, w, 100), grab(
+            [*cut, "-i", "file:" + m.path, "-filter_complex",
+             f"[0:a:0]aformat=channel_layouts=mono,showwavespic=s={max(2, round(w))}x100:colors=white:scale=sqrt"], timeout=300))
+        x += w
+    p.end()
+    return out
 
 
 class Timeline(QWidget):
@@ -70,8 +86,8 @@ class Timeline(QWidget):
         self.popup.hide()
         self.media = media
         self.stream = next((s for s in media.streams if s.type == "video"), None)
-        if media.path not in self.strips and self.length:
-            self.strips[media.path] = {}
+        if media.key not in self.strips and self.length:
+            self.strips[media.key] = {}
             threading.Thread(target=self._load, args=(media, self.stream), daemon=True).start()
         self.update()
 
@@ -92,13 +108,11 @@ class Timeline(QWidget):
                     at = media.duration * (i + 0.5) / PICTURES
                     ex.submit(lambda i=i, at=at: send(i, picture(media, stream, at, HEIGHT * 2, quick=True)))
         elif any(s.type == "audio" for s in media.streams):
-            send(-1, grab(["-i", "file:" + media.path, "-filter_complex",
-                           "[0:a:0]aformat=channel_layouts=mono,showwavespic=s=1200x100:colors=white:scale=sqrt"],
-                     timeout=300))
+            send(-1, wave(media))
 
     def _got_strip(self, media, i, image):
         if not image.isNull():
-            self.strips.setdefault(media.path, {})[i] = image
+            self.strips.setdefault(media.key, {})[i] = image
             self.update()
 
     # ---- places ------------------------------------------------------------
@@ -119,7 +133,7 @@ class Timeline(QWidget):
         if not self.length:
             return
         accent, a, b = pal.color(QPalette.ColorRole.Highlight), *(self._x(t) for t in self._ends())
-        images = self.strips.get(self.media.path, {})
+        images = self.strips.get(self.media.key, {})
         p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
         for i, image in images.items():
             if i < 0:  # a wave, drawn in the highlight colour
@@ -136,6 +150,10 @@ class Timeline(QWidget):
             k = max(cell.width() / image.width(), cell.height() / image.height())
             sw, sh = cell.width() / k, cell.height() / k
             p.drawImage(cell, image, QRectF((image.width() - sw) / 2, (image.height() - sh) / 2, sw, sh))
+        at = 0.0
+        for c in self.media.clips[:-1]:  # where one clip ends and the next begins
+            at += c.length
+            p.fillRect(QRectF(self._x(at) - 1, area.top(), 2, HEIGHT), pal.color(QPalette.ColorRole.Window))
         shade = QColor(pal.color(QPalette.ColorRole.Window))
         shade.setAlphaF(0.78)
         p.fillRect(QRectF(area.left(), area.top(), a - area.left(), HEIGHT), shade)

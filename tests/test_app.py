@@ -35,7 +35,16 @@ def shot(w, name):
 
 
 @pytest.fixture
-def win(qt, caps, clips, tmp_path):
+def notes(monkeypatch):
+    """Notifications the app wanted to show; the real desktop stays quiet."""
+    seen = []
+    monkeypatch.setattr("transcode_everything.app.notify", lambda *a: seen.append(a[-1]))
+    monkeypatch.setattr(Window, "isActiveWindow", lambda self: False)
+    return seen
+
+
+@pytest.fixture
+def win(qt, caps, clips, tmp_path, notes):
     w = Window([str(clips / "movie.mkv"), str(clips / "hdr.mkv"), str(clips / "song.flac")])
     w.show()
     until(qt, lambda: len(w.items) == 3)
@@ -57,7 +66,7 @@ def pick(box, data):
     box.setCurrentIndex(i)
 
 
-def test_convert_all(qt, win, tmp_path):
+def test_convert_all(qt, win, tmp_path, notes):
     shot(win, "1-loaded")
     c = cards(win)[0]
     pick(c.codec, "=hevc")
@@ -69,6 +78,7 @@ def test_convert_all(qt, win, tmp_path):
     win.start_btn.click()
     until(qt, lambda: not win.runner, 60)
     assert [i.state for i in win.items] == ["done"] * 3, [i.detail for i in win.items]
+    assert notes == ["3 done"]
     assert sorted(os.listdir(tmp_path)) == ["hdr.mp4", "movie.mp4", "song.mp3"]
     win.list.setCurrentRow(0)
     qt.processEvents()
@@ -202,7 +212,7 @@ def test_timeline(qt, win, clips, tmp_path):
     shot(win, "11-wave")
 
 
-def test_stop_leaves_nothing_behind(qt, win, tmp_path):
+def test_stop_leaves_nothing_behind(qt, win, tmp_path, notes):
     c = cards(win)[0]
     pick(c.codec, "=av1")
     c.t.encoder, c.t.speed = "libsvtav1", 4
@@ -212,7 +222,7 @@ def test_stop_leaves_nothing_behind(qt, win, tmp_path):
     qt.processEvents()
     win.stop()
     until(qt, lambda: not win.runner)
-    assert win.items[0].state == "stopped" and os.listdir(tmp_path) == []
+    assert win.items[0].state == "stopped" and os.listdir(tmp_path) == [] and notes == []
 
 
 def heavy(qt, win, clips, tmp_path):
@@ -280,3 +290,97 @@ def test_machine_dialog(qt, win, caps):
     qt.processEvents()
     shot(d, "5-machine")
     d.findChildren(type(d.children()[0]))
+
+
+def test_default_and_twice_in_the_window(qt, win):
+    pick(win.format, "mkv")
+    a, b = [c for c in cards(win) if c.t.type == "audio"]
+    for c in (a, b):
+        c.gear.setChecked(True)
+    a.default_box.setChecked(True)
+    b.default_box.setChecked(True)
+    assert not a.default_box.isChecked() and (a.t.default, b.t.default) == (False, True)
+    a.want_twin.emit(a)
+    until(qt, lambda: len([c for c in cards(win) if c.t.type == "audio"]) == 3)
+    twin = next(c for c in cards(win) if c.t.duplicate)
+    twin.gear.setChecked(True)
+    qt.processEvents()
+    shot(win, "12-twice")
+    twin.want_twin.emit(twin)
+    until(qt, lambda: len([c for c in cards(win) if c.t.type == "audio"]) == 2)
+
+
+def test_burned_subtitles_can_change_encoding(qt, win, tmp_path):
+    from transcode_everything import plan as P
+    from transcode_everything.probe import probe
+    (tmp_path / "x.srt").write_bytes("1\n00:00:00,000 --> 00:00:02,000\nBlåbær\n".encode("cp1252"))
+    m, p = probe(str(tmp_path / "x.srt")), win.item().plan
+    pick(cards(win)[0].codec, "=h264")  # burning in needs a converted video
+    p.tracks.append(P.Track(m, m.streams[0], action="burn", auto=False))
+    win.show_item()
+    card = cards(win)[-1]
+    assert card.gear.isEnabled() and "Western European" in win.warn.text()
+    pick(card.more.findChildren(type(win.decode))[0], "cp1251")
+    assert "Cyrillic" in win.warn.text()
+
+
+def test_sample_button(qt, win, tmp_path, monkeypatch):
+    assert not win.sample_btn.isVisible()  # too short to need one
+    ff("-f", "lavfi", "-i", "testsrc2=s=320x180:r=10:d=60", "-c:v", "libx264", tmp_path / "long.mkv")
+    win.add([str(tmp_path / "long.mkv")])
+    until(qt, lambda: len(win.items) == 4)
+    pick(cards(win)[0].codec, "=h264")
+    opened = []
+    monkeypatch.setattr(win, "open", opened.append)
+    assert win.sample_btn.isVisible()
+    shot(win, "13-sample")
+    win.sample_btn.click()
+    assert win.awake.proc or not os.path.exists("/usr/bin/systemd-inhibit")
+    until(qt, lambda: not win.runner)
+    assert opened and os.path.exists(opened[0]) and "whole file would be about" in win.info.text(), win.info.text()
+    assert win.item().state == "ready" and win.form.isEnabled() and not win.awake.proc
+    assert os.listdir(tmp_path) == ["long.mkv"]
+
+
+def test_join_in_the_window(qt, win, tmp_path, monkeypatch):
+    from test_join import clip, rgb
+    while win.items:
+        win.remove_current()
+    for n, c, size in (("one", "red", "320x180"), ("two", "lime", "320x180"), ("three", "blue", "240x240")):
+        clip(tmp_path / f"{n}.mp4", c, size)
+    win.add([str(tmp_path / f"{n}.mp4") for n in ("one", "two", "three")])
+    until(qt, lambda: len(win.items) == 3)
+    assert win.join_btn.text() == "Join all 3 files" and not win.strip.isVisible()
+    first = win.items[0].plan
+    for i in win.items[:2]:
+        i.row.setSelected(True)
+    win.items[2].row.setSelected(False)
+    assert win.join_btn.text() == "Join 2 files"
+    win.join_btn.click()
+    assert len(win.items) == 2 and win.strip.isVisible() and "without quality loss" in win.strip.about.text()
+    monkeypatch.setattr("transcode_everything.app.QFileDialog.getOpenFileNames", lambda *a: ([str(tmp_path / "three.mp4")], ""))
+    win.strip.add.emit()
+    until(qt, lambda: len(win.item().plan.media.clips) == 3)
+    assert "240×240, not 320×180" in win.strip.about.text() and not win.no_encode.isEnabled()
+    win.strip.list.setCurrentRow(2)
+    win.strip.left.click()
+    win.strip.left.click()  # follows the clip that is being moved
+    assert [c.media.name for c in win.item().plan.media.clips] == ["three.mp4", "one.mp4", "two.mp4"]
+    model = win.strip.list.model()  # what dragging the last clip to the front does
+    from PySide6.QtCore import QModelIndex
+    model.moveRow(QModelIndex(), 2, QModelIndex(), 0)
+    until(qt, lambda: win.item().plan.media.clips[0].media.name == "two.mp4")
+    until(qt, lambda: len(win.strip.icons) == 3 and len(win.timeline.strips.get(win.item().plan.media.key, {})) == 12)
+    qt.processEvents()
+    shot(win, "14-join")
+    assert "clips.txt" not in win.command.toPlainText() and "two.mp4" in win.command.toPlainText()
+    win.start_btn.click()
+    until(qt, lambda: not win.runner)
+    it = win.items[0]
+    assert it.state == "done" and it.result.warnings == [], (it.detail, it.result)
+    assert [rgb(it.result.output, t) for t in (1, 3, 5)] == ["g", "b", "r"]
+    win.strip.list.setCurrentRow(1)
+    win.strip.drop.click()
+    assert len(it.plan.media.clips) == 2 and not it.plan.media.why
+    win.strip.separate.emit()
+    assert len(win.items) == 3 and first in [i.plan for i in win.items] and not win.strip.isVisible()

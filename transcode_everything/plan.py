@@ -8,8 +8,9 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from .caps import DEVICE_NAME, Caps, device_args
-from .formats import (DEFAULT_CODECS, LOSSLESS_AUDIO, Container, codec_name, default_audio_kbps, family, knobs)
-from .probe import Media, Stream, exact_time, human_time, keyframe_before
+from .formats import (DEFAULT_CODECS, LOSSLESS_AUDIO, NORMAL_CODECS, Container, codec_name, default_audio_kbps, family, knobs)
+from .join import MIXED, chapters, graph as join_graph, segments
+from .probe import CHARSETS, Media, Stream, exact_time, human_time, keyframe_before
 
 
 class PlanError(Exception):
@@ -31,11 +32,12 @@ class Track:
     speed: int | None = None
     kbps: int = 0
     size_mb: float = 0
-    resolution: str = ""  # "", "1080" (short side) or "1280x720"
+    resolution: str = ""  # "", "1080" (short side, never enlarges) or "1280x720"
     fps: str = ""
     pix_fmt: str = ""  # "", or an exact pixel format
     hdr: str = "auto"  # auto | keep | sdr
     deinterlace: bool = False
+    smooth: bool = False  # deinterlace to twice the frame rate
     crop: str = ""  # w:h:x:y
     rotate: int = 0
     # audio
@@ -48,6 +50,7 @@ class Track:
     title: str | None = None
     default: bool | None = None
     extra: str = ""
+    duplicate: bool = False  # a second use of the track before it
 
     @property
     def type(self) -> str:
@@ -102,6 +105,8 @@ class Plan:
             return self.begin
         # With B-frames FFmpeg seeks 3/23 s too early on purpose, which would land on the keyframe
         # before. MP4 is exempt, and MPEG streams have no index and need the head start.
+        if t.media.clips:
+            return self.begin  # these start through their list of clips, see build()
         early = (t.media.format not in ("MP4 / MOV", "MPEG-TS", "MPEG")
                  and any(s.raw.get("has_b_frames") for s in t.media.streams if s.type == "video"))
         return self.begin + (0.1305 if early else 0)
@@ -125,6 +130,40 @@ def settle(plan: Plan) -> None:
 def seconds(x: float) -> str:
     """Never rounded: a hair too early would mean another keyframe."""
     return f"{x:.6f}".rstrip("0").rstrip(".")
+
+
+def set_default(plan: Plan, track: Track, on: bool) -> None:
+    """Only one track of a kind can be the default, or players just take the first."""
+    if on:
+        for t in plan.tracks:
+            if t.type == track.type:
+                t.default = False
+    track.default = on
+
+
+def add_duplicate(caps: Caps, plan: Plan, track: Track) -> None:
+    """Use a track twice, for example as it is and as stereo AAC."""
+    at = next(i for i, t in enumerate(plan.tracks) if t is track) + 1
+    while at < len(plan.tracks) and plan.tracks[at].duplicate:
+        at += 1
+    plan.tracks.insert(at, Track(track.media, track.stream, deinterlace=track.stream.interlaced, lang=track.lang,
+                                 title=track.title, default=False, duplicate=True))
+    autofit(caps, plan)
+
+
+SAMPLE = 20  # seconds
+
+
+def can_sample(plan: Plan) -> bool:
+    return plan.container.kind in ("video", "audio") and plan.duration > 2 * SAMPLE
+
+
+def sample_plan(plan: Plan, out_dir: str) -> Plan:
+    """The same conversion for a short piece from the middle."""
+    start = plan.begin + (plan.duration - SAMPLE) / 2
+    tracks = [replace(t, size_mb=t.size_mb * SAMPLE / plan.duration) for t in plan.tracks]
+    return replace(plan, tracks=tracks, start=start, end=start + SAMPLE, keyframe=(), before=(), out_dir=out_dir,
+                   out_name=f"{plan.out_name} (sample)")
 
 
 # ---- choosing -----------------------------------------------------------
@@ -192,16 +231,20 @@ def autofit(caps: Caps, plan: Plan) -> None:
             continue
         if plan.no_encode:
             t.action = "drop"
-            t.note = f"{c.label} cannot hold {codec_name(s.codec)} without converting it"
+            t.note = (f"{c.label} cannot hold {codec_name(s.codec)} without converting it" if s.codec != MIXED
+                      else "The clips differ, so they have to be converted")
             continue
         want = "" if s.bitmap else pick_codec(caps, c, kind)
+        own = s.raw.get("source_codec")  # joined clips stay what the first one was
+        if own in NORMAL_CODECS and caps.encoders(own) and caps.fits(own, c):
+            want = own
         if not want:
             t.action = "drop"
             t.note = ("Image subtitles do not fit here. Burn them in, or use MKV." if s.bitmap
                       else f"{c.label} cannot hold {kind} tracks")
             continue
         set_codec(caps, t, want)
-        t.note = f"{c.label} cannot hold {codec_name(s.codec)}, so this is converted"
+        t.note = f"{c.label} cannot hold {codec_name(s.codec)}, so this is converted" if s.codec != MIXED else "The clips differ, so they are converted"
         if c.kind == "image":
             t.note = "One picture, taken at the start time"
         taken.add(kind)
@@ -209,7 +252,7 @@ def autofit(caps: Caps, plan: Plan) -> None:
 
 def new_plan(caps: Caps, media: Media, container: Container) -> Plan:
     plan = Plan(media, container, [Track(media, s, deinterlace=s.interlaced) for s in media.streams],
-                out_dir=os.path.dirname(os.path.abspath(media.path)), out_name=Path(media.path).stem)
+                out_dir=os.path.dirname(os.path.abspath(media.path)), out_name=Path(media.path).stem + (" (joined)" if media.clips else ""))
     autofit(caps, plan)
     return plan
 
@@ -255,6 +298,7 @@ GOALS = {
 def apply_goal(caps: Caps, plan: Plan, goal: str) -> None:
     cid = {"compatible": "mp4", "small": "mkv", "edit": "mov", "archive": "mkv", "audio": "m4a"}.get(goal)
     plan.no_encode, plan.before = False, ()
+    plan.tracks = [t for t in plan.tracks if not t.duplicate]
     if cid:
         plan.container = caps.container(cid)
     for t in plan.tracks:
@@ -280,23 +324,34 @@ def apply_goal(caps: Caps, plan: Plan, goal: str) -> None:
 def copy_settings(caps: Caps, src: Plan, dst: Plan) -> None:
     """Use one file's choices for another: first video like first video, and so on."""
     dst.container, dst.decode = src.container, src.decode
-    dst.no_encode, dst.before = src.no_encode, ()
+    dst.no_encode, dst.before = src.no_encode and not dst.media.mixed, ()
     dst.chapters, dst.metadata, dst.extra = src.chapters, src.metadata, src.extra
     seen: dict = {}
     keep = ("media", "stream", "lang", "title", "default", "crop", "note")
-    for t in dst.tracks:
-        same = [x for x in src.tracks if x.type == t.type]
+
+    def imitate(t, like):
+        for name in Track.__dataclass_fields__:
+            if name not in keep:
+                setattr(t, name, getattr(like, name))
+        t.deinterlace = t.stream.interlaced
+
+    tracks = []
+    for t in [t for t in dst.tracks if not t.duplicate]:
+        tracks.append(t)
+        same = [x for x in src.tracks if x.type == t.type and not x.duplicate]
         n = seen.get(t.type, 0)
         seen[t.type] = n + 1
         if not same:
             continue
         like = same[min(n, len(same) - 1)]
-        for name in Track.__dataclass_fields__:
-            if name not in keep:
-                setattr(t, name, getattr(like, name))
-        t.deinterlace = t.stream.interlaced
+        imitate(t, like)
         if t.action == "burn" and n:
             t.action = "drop"
+        for twin in src.tracks if n < len(same) else []:
+            if twin.duplicate and twin.stream is like.stream:
+                tracks.append(Track(t.media, t.stream, default=False))
+                imitate(tracks[-1], twin)
+    dst.tracks = tracks
     autofit(caps, dst)
 
 
@@ -315,8 +370,14 @@ def output_size(t: Track) -> tuple:
     elif t.resolution:
         short = int(t.resolution)
         k = short / min(w, h)
+        if k >= 1:  # already small enough
+            return w, h
         w, h = (round(w * k / 2) * 2, short) if w >= h else (short, round(h * k / 2) * 2)
     return w, h
+
+
+def resized(t: Track) -> bool:
+    return bool(t.resolution) and output_size(t) != output_size(replace(t, resolution=""))
 
 
 def output_format(caps: Caps, t: Track) -> str:
@@ -354,22 +415,26 @@ def to_sdr(caps: Caps, t: Track) -> bool:
     return t.hdr == "sdr" or not deep(caps, t) or t.codec in ("gif", "webp", "mjpeg", "png", "apng", "tiff", "bmp")
 
 
+def tonemap(caps: Caps) -> list:
+    if caps.d["filters"].get("libplacebo"):
+        first = ("libplacebo=tonemapping=auto:colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv"
+                 ":format=yuv420p10le")
+    else:
+        first = ("zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=hable:desat=0,"
+                 "zscale=t=bt709:m=bt709:r=tv,format=yuv420p10le")
+    # Otherwise players still see an HDR label on an SDR picture.
+    return [first, *(f"sidedata=mode=delete:type={x}" for x in ("MASTERING_DISPLAY_METADATA", "CONTENT_LIGHT_LEVEL"))]
+
+
 def _filters(caps: Caps, plan: Plan, t: Track, links: dict) -> tuple:
     """(filters before a bitmap overlay, filters after it) for frames in system memory."""
     s, a, b = t.stream, [], []
     if t.deinterlace:
-        a.append("bwdif")
+        a.append(f"bwdif=mode={'send_field' if t.smooth else 'send_frame'}")
     if t.crop:
         a.append(f"crop={t.crop}")
     if to_sdr(caps, t):
-        if caps.d["filters"].get("libplacebo"):
-            a.append("libplacebo=tonemapping=auto:colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv"
-                     ":format=yuv420p10le")
-        else:
-            a.append("zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=hable:desat=0,"
-                     "zscale=t=bt709:m=bt709:r=tv,format=yuv420p10le")
-        # Otherwise players still see an HDR label on an SDR picture.
-        a += [f"sidedata=mode=delete:type={x}" for x in ("MASTERING_DISPLAY_METADATA", "CONTENT_LIGHT_LEVEL")]
+        a += tonemap(caps)
     for sub in plan.tracks:
         if sub.action == "burn" and not sub.stream.bitmap and is_burn_target(plan, t):
             shift = plan.seek
@@ -381,7 +446,7 @@ def _filters(caps: Caps, plan: Plan, t: Track, links: dict) -> tuple:
         b.append(f"fps={t.fps}")
     w, h = output_size(t)
     fmt = output_format(caps, t)
-    if t.resolution:
+    if resized(t):
         b.append(f"scale={w}:{h}:flags=lanczos")
     elif re.search(r"420|nv12|p010", fmt) and (w % 2 or h % 2):
         b.append("crop=trunc(iw/2)*2:trunc(ih/2)*2:0:0")
@@ -414,9 +479,17 @@ def check(caps: Caps, plan: Plan) -> list:
     if plan.no_encode and c.kind in ("video", "image"):
         for t in plan.tracks:
             if t.type == "video" and t.auto and t.action == "drop" and (c.kind == "image" or not caps.fits(t.stream.codec, c)):
+                if plan.media.mixed:
+                    raise PlanError("These clips differ, so they can only be joined by converting them. Allow re-encoding.")
                 raise PlanError(f"{c.label} cannot take this {codec_name(t.stream.codec)} video without re-encoding. "
                                 "Pick another format, or allow re-encoding.")
     live = [t for t in plan.tracks if t.action in ("copy", "encode")]
+    for t in live:
+        if t.type == "video" and t.action == "encode":
+            if t.resolution and not re.fullmatch(r"[1-9]\d*(x[1-9]\d*)?", t.resolution):
+                raise PlanError(f"“{t.resolution}” is not a size. Use 720p or 1280x720.")
+            if t.crop and not re.fullmatch(r"[1-9]\d*:[1-9]\d*:\d+:\d+", t.crop):
+                raise PlanError(f"“{t.crop}” is not a crop. Use width:height:x:y.")
     if not [t for t in live if t.type in ("video", "audio", "subtitle")]:
         raise PlanError("Nothing is left to save. Keep at least one track.")
     if plan.media.duration and (plan.start or 0) >= plan.media.duration:
@@ -430,12 +503,18 @@ def check(caps: Caps, plan: Plan) -> list:
                 raise PlanError(f"{c.label} cannot hold {codec_name(codec)}.")
             if t.type == "subtitle" and t.action == "encode" and t.stream.bitmap:
                 raise PlanError("Image subtitles cannot become text. Copy them, burn them in or remove them.")
+    for m in plan.files:
+        if m.charset and any(t.media is m and t.action != "drop" for t in plan.tracks):
+            warn.append(f"{m.name} is not Unicode, so it is read as {dict(CHARSETS)[m.charset]}. If letters look wrong, "
+                        "change its text encoding under Options.")
     burns = [t for t in plan.tracks if t.action == "burn"]
     target = next((t for t in live if t.type == "video" and t.action == "encode"), None)
     if burns and not target:
         raise PlanError("Burned-in subtitles become part of the picture, so the video must be converted, not copied.")
     if burns and target and target.stream.hdr and not to_sdr(caps, target):
         warn.append("Burned-in subtitles can look very bright on HDR video.")
+    if any(b.media.clips and not b.stream.bitmap for b in burns):
+        raise PlanError("Subtitles inside joined clips cannot be burned in. Burn them in per file, then join.")
     if burns and not caps.d["filters"].get("subtitles") and any(not b.stream.bitmap for b in burns):
         raise PlanError("This FFmpeg was built without libass, so it cannot burn in text subtitles.")
     if plan.start and plan.copied_video:
@@ -539,11 +618,34 @@ def build(caps: Caps, plan: Plan, workdir: str, output: str = "", force_cpu_deco
     cpu_only = force_cpu_decode or plan.decode == "cpu"
     # Filters need heavy escaping for paths; short links avoid all of it.
     links = {}
+    cut = plan.copied_video if plan.settled else None
+    listed = cut.media if cut and cut.media.clips and plan.seek else None  # starts in the list, not with -ss
     for i, m in enumerate(files):
         link = os.path.join(workdir, f"in{i}")
-        if not os.path.islink(link):
-            os.symlink(os.path.abspath(m.path), link)
         links[id(m)] = link
+        if m.clips:
+            lines = ["ffconcat version 1.0"]
+            for k, clip in enumerate(m.clips):
+                name = f"clip{i}_{k}_"
+                if not os.path.islink(os.path.join(workdir, name)):
+                    os.symlink(os.path.abspath(clip.media.path), os.path.join(workdir, name))
+                if m is not listed:
+                    lines += [f"file {name}", f"duration {seconds(clip.media.duration)}"]
+            # Seeking in the whole list can land a keyframe too early. This is exact.
+            for clip, at, long, _ in segments(m, plan.begin, m.duration) if m is listed else []:
+                k = next(k for k, x in enumerate(m.clips) if x is clip)
+                lines.append(f"file clip{i}_{k}_")
+                if at:  # MPEG streams have no index and need a head start; copying waits for the keyframe
+                    back = 0.1305 if clip.media.format in ("MPEG-TS", "MPEG") else 0
+                    lines.append(f"inpoint {seconds(max(0, at + clip.media.first - back))}")
+                lines.append(f"duration {seconds(long)}")
+            Path(link).write_text("\n".join(lines) + "\n")
+            continue
+        if m.charset:  # FFmpeg wants Unicode, also for copying
+            text = Path(m.path).read_bytes().decode(m.charset, "replace")
+            Path(link).write_bytes(text.encode("utf-8"))
+        elif not os.path.islink(link):
+            os.symlink(os.path.abspath(m.path), link)
     output = output or unique_path(plan)
     temp = os.path.join(os.path.dirname(output), f".{Path(output).stem[:80]}.{os.getpid()}.part.{c.ext}")
 
@@ -575,7 +677,6 @@ def build(caps: Caps, plan: Plan, workdir: str, output: str = "", force_cpu_deco
         if users and fam in ("vaapi", "cuda") and all(plain):
             on_gpu.add(id(m))
 
-    cut = plan.copied_video if plan.settled else None
     fams = [f for f in dict.fromkeys(decode.values()) if f]
     uploads = [f for f in dict.fromkeys(family(t.encoder) for t in encoded) if f in ("vaapi", "vulkan")]
     if len(uploads) > 1:
@@ -586,19 +687,37 @@ def build(caps: Caps, plan: Plan, workdir: str, output: str = "", force_cpu_deco
     if uploads:
         head += ["-filter_hw_device", DEVICE_NAME[uploads[0]]]
 
-    for m in files:
+    number, parts, count = {}, {}, 0
+    for i, m in enumerate(files):
+        number[id(m)] = count
+        if m.mixed:
+            parts[id(m)] = segments(m, plan.begin, plan.begin + plan.duration)
+            for clip, at, long, _ in parts[id(m)]:
+                k = next(k for k, x in enumerate(m.clips) if x is clip)
+                head += ["-ss", seconds(at), "-t", seconds(long), "-i", os.path.join(workdir, f"clip{i}_{k}_")]
+                count += 1
+            continue
+        count += 1
         fam = decode.get(id(m))
         if fam:
             head += ["-hwaccel", fam, "-hwaccel_device", DEVICE_NAME[fam]]
             if id(m) in on_gpu:
                 head += ["-hwaccel_output_format", fam]
-        if plan.seek:
+        if plan.seek and m is not listed:
             if cut and cut.media is m:
                 head += ["-noaccurate_seek"]  # or converted sound would start later than the picture
             head += ["-ss", seconds(plan.seek)]
-        head += ["-i", links[id(m)]]
+        head += [*(["-f", "concat", "-safe", "0"] if m.clips else []), "-i", links[id(m)]]
+    about = chaps = 0  # the inputs that tags and chapters come from
+    if plan.media.clips:
+        about, chaps = count, count + 1
+        Path(workdir, "chapters").write_text(chapters(segments(plan.media, plan.begin, plan.begin + plan.duration)))
+        first = os.path.join(workdir, "first")
+        if not os.path.islink(first):
+            os.symlink(os.path.abspath(plan.media.path), first)
+        head += ["-i", first,
+                 "-f", "ffmetadata", "-i", os.path.join(workdir, "chapters")]
     length = seconds(max(0.001, plan.duration - (plan.seek - plan.begin)))
-    number = {id(m): i for i, m in enumerate(files)}
 
     def one(passno: int) -> list:
         maps, opts, graph, log = [], [], [], os.path.join(workdir, "pass")
@@ -608,12 +727,17 @@ def build(caps: Caps, plan: Plan, workdir: str, output: str = "", force_cpu_deco
             s, src = t.stream, f"{number[id(t.media)]}:{t.stream.index}"
             if t.type == "cover" and c.cover == "attach":
                 continue
+            joined = t.media.mixed
+            if joined:
+                src = f"j{n}"
+                graph.append(join_graph(t.media, s, parts[id(t.media)], number[id(t.media)], tonemap(caps)).replace(
+                    f"[j{s.index}_", f"[k{n}_") + f"[{src}]")
             if t.type == "video" and t.action == "encode":
                 fam = family(t.encoder)
                 if id(t.media) in on_gpu:
                     w, h = output_size(t)
                     scaler = {"vaapi": "scale_vaapi", "cuda": "scale_cuda"}[decode[id(t.media)]]
-                    size = f"w={w}:h={h}:" if t.resolution else ""
+                    size = f"w={w}:h={h}:" if resized(t) else ""
                     fmt = {"p010le": "p010"}.get(output_format(caps, t), "nv12")
                     chain, burn = [f"{scaler}={size}format={fmt}"], False
                 else:
@@ -630,18 +754,32 @@ def build(caps: Caps, plan: Plan, workdir: str, output: str = "", force_cpu_deco
                         graph.append(f"[b{i}][s{i}]overlay=(W-w)/2:(H-h)/2:eof_action=pass[b{i + 1}]")
                     graph.append(f"[b{len(bitmap)}]{','.join(after) or 'null'}[v{n}]")
                     maps += ["-map", f"[v{n}]"]
+                elif joined:
+                    graph.append(f"[{src}]{','.join(chain) or 'null'}[v{n}]")
+                    maps += ["-map", f"[v{n}]"]
                 else:
                     maps += ["-map", src]
                     if chain:
                         opts += [f"-filter:{n}", ",".join(chain)]
                 opts += _video_args(caps, plan, t, n, passno, log)
-            else:
+            elif not joined:
                 maps += ["-map", src]
             out_codec = t.codec if t.action == "encode" else s.codec
             if t.action == "copy":
                 opts += [f"-c:{n}", "copy"]
+                if t.type == "audio" and plan.seek and not cut:
+                    opts += [f"-copypriorss:{n}", "0"]  # or the sound starts before the picture
             elif t.type == "audio":
-                opts += _audio_args(caps, t, n)
+                args = _audio_args(caps, t, n)
+                if joined:
+                    chain = "anull"
+                    if f"-filter:{n}" in args:
+                        i = args.index(f"-filter:{n}")
+                        chain = args[i + 1]
+                        del args[i:i + 2]
+                    graph.append(f"[{src}]{chain}[v{n}]")
+                    maps += ["-map", f"[v{n}]"]
+                opts += args
             elif t.type == "subtitle":
                 opts += [f"-c:{n}", t.encoder]
             if t.type == "video" and out_codec == "hevc" and c.muxer in ("mp4", "mov"):
@@ -674,7 +812,7 @@ def build(caps: Caps, plan: Plan, workdir: str, output: str = "", force_cpu_deco
                      f"mimetype=image/{'jpeg' if jpeg else 'png'}", f"-metadata:s:{n}",
                      f"filename=cover.{'jpg' if jpeg else 'png'}"]
             n += 1
-        tail = ["-map_metadata", "0" if plan.metadata else "-1", "-map_chapters", "0" if plan.chapters else "-1"]
+        tail = ["-map_metadata", str(about) if plan.metadata else "-1", "-map_chapters", str(chaps) if plan.chapters else "-1"]
         if plan.end is not None:
             tail += ["-t", length]
         if plan.seek and cut:
@@ -741,7 +879,8 @@ def _tags(t: Track, n: int) -> list:
     if t.type == "cover":
         args += [f"-disposition:{n}", "attached_pic"]
     elif t.default is not None:
-        flags = "+".join([x for x, on in (("default", t.default), ("forced", t.stream.forced)) if on]) or "0"
+        others = [k for k, on in t.stream.raw.get("disposition", {}).items() if on and k != "default"]
+        flags = "+".join((["default"] if t.default else []) + others) or "0"
         args += [f"-disposition:{n}", flags]
     if t.action == "encode":  # the old numbers describe the source
         for key in ("BPS", "NUMBER_OF_BYTES", "NUMBER_OF_FRAMES", "_STATISTICS_TAGS", "ENCODER"):
