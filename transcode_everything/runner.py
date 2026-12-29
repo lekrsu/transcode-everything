@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import collections
 import os
+import shutil
 import signal
 import subprocess
 import tempfile
@@ -53,13 +54,15 @@ class Runner:
         self.proc: subprocess.Popen | None = None
         self.cancelled = self.paused = False
         self.lock = threading.Lock()
+        self.finished = threading.Event()  # set once nothing runs and the unfinished file is gone
 
     def cancel(self):
         with self.lock:
             self.cancelled = True
             if self.proc and self.proc.poll() is None:
-                self.proc.send_signal(signal.SIGCONT)
-                self.proc.terminate()
+                # Asked politely, FFmpeg first finishes what it is doing, which can take very long.
+                # The unfinished file is thrown away anyway. This also works while paused.
+                self.proc.kill()
 
     def pause(self, on: bool):
         with self.lock:
@@ -68,6 +71,12 @@ class Runner:
                 self.proc.send_signal(signal.SIGSTOP if on else signal.SIGCONT)
 
     def run(self) -> Result:
+        try:
+            return self._run()
+        finally:
+            self.finished.set()
+
+    def _run(self) -> Result:
         begin = time.monotonic()
         with tempfile.TemporaryDirectory(prefix="transcode-") as work:
             job = build(self.caps, self.plan, work)
@@ -100,10 +109,12 @@ class Runner:
 
     def _one(self, step: str, argv: list, duration: float) -> str:
         argv = [argv[0], "-progress", "pipe:1", *argv[1:]]
+        # If this app crashes or is killed, the kernel stops FFmpeg too.
+        tied = ["setpriv", "--pdeathsig", "KILL", "--"] if shutil.which("setpriv") else []
         with self.lock:
             if self.cancelled:
                 raise Cancelled
-            self.proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            self.proc = subprocess.Popen(tied + argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                          stderr=subprocess.PIPE, text=True, errors="replace",
                                          env=dict(os.environ, SVT_LOG="1"))
             if self.paused:

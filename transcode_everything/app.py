@@ -176,7 +176,13 @@ class Window(QMainWindow):
         self.info = QLabel()
         self.pause_btn = QPushButton("Pause", checkable=True)
         self.pause_btn.toggled.connect(self.pause)
-        self.stop_btn = QPushButton("Stop")
+        self.stop_btn = QPushButton(QIcon.fromTheme("media-playback-stop"), "Stop")
+        self.stop_btn.setStyleSheet("QPushButton { background: #c0392b; color: white; font-weight: bold;"
+                                    " padding: 6px 18px; border-radius: 4px; }"
+                                    "QPushButton:hover { background: #e74c3c; }"
+                                    "QPushButton:disabled { background: #7f8c8d; }")
+        self.stop_btn.setToolTip("Stop now and delete the unfinished file (Esc)")
+        QShortcut(QKeySequence("Esc"), self, self.stop)
         self.stop_btn.clicked.connect(self.stop)
         self.start_btn = QPushButton(QIcon.fromTheme("media-playback-start"), "Convert")
         self.start_btn.setDefault(True)
@@ -603,6 +609,7 @@ class Window(QMainWindow):
         self.start_btn.setEnabled(bool(ready) and bool(self.caps))
         self.pause_btn.setVisible(busy)
         self.stop_btn.setVisible(busy)
+        self.stop_btn.setEnabled(busy and not self.runner.cancelled)
         self.total.setVisible(busy)
         self.remove_btn.setEnabled(bool(self.items) and self.item() is not self.active)
 
@@ -675,6 +682,8 @@ class Window(QMainWindow):
     def stop(self):
         self.queue = []
         if self.runner:
+            self.info.setText("Stopping…")
+            self.stop_btn.setEnabled(False)
             self.runner.cancel()
 
     def closeEvent(self, e):
@@ -684,9 +693,8 @@ class Window(QMainWindow):
                 e.ignore()
                 return
             self.stop()
-            for w in threading.enumerate():
-                if w is not threading.current_thread() and w.daemon:
-                    w.join(3)
+            if self.runner:
+                self.runner.finished.wait(20)
         self.preview_dir.cleanup()
         e.accept()
 

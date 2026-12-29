@@ -1,5 +1,7 @@
 """Drive the real window, off screen."""
 import os
+import subprocess
+import sys
 import time
 
 import pytest
@@ -7,6 +9,7 @@ import pytest
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtWidgets import QApplication, QMessageBox, QTabWidget  # noqa: E402
 
+from conftest import ff  # noqa: E402
 from transcode_everything.app import MachineDialog, Window  # noqa: E402
 from transcode_everything.cards import TrackCard  # noqa: E402
 
@@ -159,6 +162,56 @@ def test_stop_leaves_nothing_behind(qt, win, tmp_path):
     win.stop()
     until(qt, lambda: not win.runner)
     assert win.items[0].state == "stopped" and os.listdir(tmp_path) == []
+
+
+def heavy(qt, win, clips, tmp_path):
+    """A conversion that is slow to react: full-size GIF frames."""
+    ff("-f", "lavfi", "-i", "testsrc2=s=1920x1080:r=60:d=20", "-c:v", "libx264", "-preset", "ultrafast", clips / "big.mp4")
+    while win.items:
+        win.remove_current()
+    win.add([str(clips / "big.mp4")])
+    until(qt, lambda: win.items)
+    win.item().plan.out_dir = str(tmp_path)
+    pick(win.format, "gif")
+    assert "very slow" in win.warn.text()
+    win.start_btn.click()
+    until(qt, lambda: win.runner and win.runner.proc and win.total.value() > 0)
+    return win.runner.proc
+
+
+def test_stop_is_immediate(qt, win, clips, tmp_path):
+    proc = heavy(qt, win, clips, tmp_path)
+    shot(win, "9-busy")
+    begin = time.time()
+    win.stop_btn.click()
+    until(qt, lambda: not win.runner)
+    assert time.time() - begin < 1 and proc.poll() is not None and os.listdir(tmp_path) == []
+
+
+def test_closing_stops_ffmpeg(qt, win, clips, tmp_path, monkeypatch):
+    proc = heavy(qt, win, clips, tmp_path)
+    monkeypatch.setattr(QMessageBox, "question", lambda *a: QMessageBox.StandardButton.Yes)
+    win.close()
+    assert proc.poll() is not None and os.listdir(tmp_path) == []
+
+
+def test_ffmpeg_dies_with_the_app(clips, tmp_path):
+    """Even kill -9 on the app must not leave FFmpeg running."""
+    code = ("import sys;sys.path.insert(0,sys.argv[1]);from transcode_everything import caps,plan,probe,runner\n"
+            "c=caps.cached();p=plan.new_plan(c,probe.probe(sys.argv[2]),c.container('gif'));p.out_dir=sys.argv[3]\n"
+            "r=runner.Runner(c,p);r.report=lambda x:x.fraction>0 and print(r.proc.pid,flush=True)\nr.run()")
+    ff("-f", "lavfi", "-i", "testsrc2=s=1920x1080:r=60:d=20", "-c:v", "libx264", "-preset", "ultrafast", tmp_path / "b.mp4")
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    app = subprocess.Popen([sys.executable, "-c", code, root, str(tmp_path / "b.mp4"), str(tmp_path)],
+                           stdout=subprocess.PIPE, text=True)
+    pid = int(app.stdout.readline())
+    assert os.path.exists(f"/proc/{pid}")
+    app.kill()
+    app.wait()
+    end = time.time() + 5
+    while os.path.exists(f"/proc/{pid}") and time.time() < end:
+        time.sleep(0.05)
+    assert not os.path.exists(f"/proc/{pid}")
 
 
 def test_unreadable_file(qt, win, tmp_path, monkeypatch):

@@ -39,7 +39,7 @@ MAIN_CODECS = {
     "subtitle": ["subrip", "ass", "mov_text", "webvtt"],
 }
 # The short lists behind the "Normal" tabs. Everything else is under "All".
-NORMAL_CODECS = {"h264", "hevc", "av1", "vvc", "vp9", "prores", "dnxhd", "ffv1", "gif",
+NORMAL_CODECS = {"h264", "hevc", "av1", "vvc", "vp9", "prores", "dnxhd", "ffv1",
                  "aac", "opus", "mp3", "ac3", "eac3", "flac", "alac", "pcm_s16le", "pcm_s24le",
                  "subrip", "ass", "mov_text", "webvtt"}
 NORMAL_FORMATS = {"mp4", "mkv", "mov", "webm", "avi", "gif", "mp3", "m4a", "flac", "wav", "opus", "ogg",

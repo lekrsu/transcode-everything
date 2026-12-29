@@ -362,6 +362,10 @@ def check(caps: Caps, plan: Plan) -> list:
                 warn.append("Keeping HDR in 8-bit video causes visible banding.")
             if t.rate_mode == "size":
                 video_kbps(plan, t)
+            w, h = output_size(t)
+            if t.codec == "gif" and w * h > 800 * 600 and plan.duration > 3:
+                warn.append("GIF at this size is very slow and makes a huge file. Under Options, try Size 480p and "
+                            "Frame rate 15.")
     if len(live) != len([t for t in plan.tracks if t.action != "burn" and t.type != "data"]):
         n = len([t for t in plan.tracks if t.action == "drop" and t.type != "data"])
         warn.append(f"{n} track{'s' if n > 1 else ''} will be left out.")
