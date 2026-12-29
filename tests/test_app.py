@@ -7,6 +7,8 @@ import time
 import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+from PySide6.QtCore import QPoint, Qt  # noqa: E402
+from PySide6.QtTest import QTest  # noqa: E402
 from PySide6.QtWidgets import QApplication, QMessageBox, QTabWidget  # noqa: E402
 
 from conftest import ff  # noqa: E402
@@ -149,6 +151,55 @@ def test_mistakes_are_explained(qt, win):
     assert "Burned-in" in win.warn.text()
     win.start_btn.click()
     assert win.runner is None and "Burned-in" in win.info.text()
+
+
+def drag(w, a, b):
+    y = w.height() // 2
+    QTest.mousePress(w, Qt.MouseButton.LeftButton, pos=QPoint(int(a), y))
+    QTest.mouseMove(w, QPoint(int(b), y))
+    QTest.mouseRelease(w, Qt.MouseButton.LeftButton, pos=QPoint(int(b), y))
+
+
+def test_timeline(qt, win, clips, tmp_path):
+    ff("-f", "lavfi", "-i", "testsrc2=s=640x360:r=24:d=12", "-c:v", "libx264", "-g", 48, "-sc_threshold", 0, "-bf", 3,
+       tmp_path / "cut.mkv")
+    win.add([str(tmp_path / "cut.mkv")])
+    until(qt, lambda: len(win.items) == 4)
+    p, line = win.item().plan, win.timeline
+    until(qt, lambda: len(line.strips[p.media.path]) == 12)
+    win.no_encode.click()
+    assert p.no_encode and p.container.id == "mp4" and cards(win)[0].t.action == "copy"
+    drag(line, line._x(0) - 3, line._x(5) - 3)
+    drag(line, line._x(12) + 3, line._x(9) + 3)
+    assert abs(p.start - 5) < 0.05 and abs(p.end - 9) < 0.05
+    until(qt, lambda: p.settled and "instead of" in win.warn.text())
+    assert abs(line.begin - 4) < 0.01 and win.t0.text().startswith("0:0")
+    qt.processEvents()
+    shot(win, "10-timeline")
+    QTest.keyClick(line, Qt.Key.Key_Left)  # one frame, on the end that was used last
+    assert abs(p.end - 9 + 1 / 24) < 0.05
+    drag(line, line._x(p.end) + 3, line._x(1))
+    assert p.end > p.start  # the ends cannot pass each other
+    win.t1.setText("9")
+    win.times()
+    pick(cards(win)[0].codec, "=h264")  # converting after all: exact again
+    assert not p.no_encode and not win.no_encode.isChecked() and p.begin == p.start
+    win.no_encode.click()
+    win.no_encode.click()
+    assert cards(win)[0].t.action == "encode"
+    win.no_encode.click()
+    until(qt, lambda: p.settled)
+    win.start_btn.click()
+    until(qt, lambda: not win.runner, 60)
+    it = win.items[3]
+    assert it.state == "done" and it.result.warnings == [], it.detail
+    win.whole.click()
+    assert p.start is None and p.end is None and win.t0.text() == ""
+    win.list.setCurrentRow(2)  # sound only: a wave
+    until(qt, lambda: -1 in line.strips[win.item().plan.media.path])
+    assert line.strips[win.item().plan.media.path][-1].hasAlphaChannel() and line.width() > 500
+    qt.processEvents()
+    shot(win, "11-wave")
 
 
 def test_stop_leaves_nothing_behind(qt, win, tmp_path):

@@ -13,7 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
 from .caps import Caps, reason, run
-from .plan import Plan, PlanError, build, unique_path
+from .plan import Plan, PlanError, build, settle, unique_path
 from .probe import human_time, probe
 
 
@@ -78,6 +78,7 @@ class Runner:
 
     def _run(self) -> Result:
         begin = time.monotonic()
+        settle(self.plan)
         with tempfile.TemporaryDirectory(prefix="transcode-") as work:
             job = build(self.caps, self.plan, work)
             os.makedirs(os.path.dirname(job.output) or ".", exist_ok=True)
@@ -183,7 +184,7 @@ def verify(plan: Plan, path: str) -> list:
     def similar(at):
         small = "scale=320:180,format=gray,trim=end_frame=1,settb=1/1000,setpts=0"
         _, _, err = run(["ffmpeg", "-hide_banner", "-nostdin", "-ss", f"{at:.2f}", "-i", "file:" + path,
-                         "-ss", f"{at + (plan.start or 0):.2f}", "-i", "file:" + first.media.path, "-lavfi",
+                         "-ss", f"{at + plan.begin:.2f}", "-i", "file:" + first.media.path, "-lavfi",
                          f"[0:v:0]{small}[a];[1:{first.stream.index}]{small}[b];[a][b]ssim", "-f", "null", "-"],
                         timeout=120)
         try:

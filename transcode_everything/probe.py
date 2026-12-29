@@ -74,6 +74,7 @@ class Media:
     bitrate: int
     streams: list
     chapters: int = 0
+    first: float = 0  # timestamp the file starts at; all other times count from here
 
     @property
     def name(self) -> str:
@@ -106,6 +107,13 @@ def human_rate(bps: float) -> str:
 def human_time(s: float) -> str:
     s = int(s + 0.5)
     return f"{s // 3600}:{s // 60 % 60:02}:{s % 60:02}" if s >= 3600 else f"{s // 60}:{s % 60:02}"
+
+
+def exact_time(s: float) -> str:
+    """Like human_time, but to the millisecond, so that parse_time gives the same time back."""
+    ms = round(s * 1000)
+    text = human_time(ms // 1000)
+    return text + f".{ms % 1000:03}".rstrip("0") if ms % 1000 else text
 
 
 def parse_time(text: str) -> float | None:
@@ -190,7 +198,31 @@ def probe(path: str) -> Media:
         rest = sum(s.bitrate for s in streams)
         video[0].bitrate = max(0, _int(fmt.get("bit_rate")) - rest)
     return Media(path, names.get(fmt["format_name"], fmt["format_name"].split(",")[0].upper()), duration, size,
-                 _int(fmt.get("bit_rate")), streams, len(data.get("chapters", [])))
+                 _int(fmt.get("bit_rate")), streams, len(data.get("chapters", [])), float(fmt.get("start_time") or 0))
+
+
+def keyframe_before(media: Media, stream: Stream, at: float) -> float | None:
+    """The last point at or before `at` where this video can be cut without converting it."""
+    target = at + media.first
+    # Reading starts near the wanted time, so this is quick in huge files too. Some formats land
+    # after the keyframe, or have them far apart; then look further back.
+    for back in (0, 5, 30, 120, None):
+        begin = "" if back is None or target - back <= media.first else f"{target - back:.6f}"
+        _, out, _ = run(["ffprobe", "-v", "error", "-select_streams", str(stream.index), "-read_intervals",
+                         f"{begin}%{target + 0.1:.6f}", "-show_entries", "packet=pts_time,dts_time,flags", "-of",
+                         "json", "file:" + media.path], timeout=120)
+        try:
+            packets = json.loads(out).get("packets", [])
+        except ValueError:
+            packets = []
+        times = [float(p.get("pts_time") or p["dts_time"]) for p in packets
+                 if "K" in p.get("flags", "") and ("pts_time" in p or "dts_time" in p)]
+        times = [t for t in times if t <= target + 0.001]  # typed times are rounded to milliseconds
+        if times:
+            return max(0.0, max(times) - media.first)
+        if not begin:
+            break
+    return None
 
 
 def detect_crop(media: Media, stream: Stream) -> str:

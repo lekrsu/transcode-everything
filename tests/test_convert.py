@@ -6,7 +6,7 @@ import pytest
 
 from transcode_everything import plan as P
 from transcode_everything.formats import family
-from transcode_everything.probe import parse_time, probe
+from transcode_everything.probe import exact_time, parse_time, probe
 from transcode_everything.runner import JobError, Runner, verify
 
 
@@ -177,6 +177,61 @@ def test_trim_and_audio_options(caps, clips, tmp_path):
     assert abs(m.duration - 2) < 0.2 and (s.channels, s.lang, s.codec) == (2, "swe", "aac")
 
 
+def frames(path):
+    """A fingerprint per picture, to see exactly which source frames a cut kept."""
+    out = subprocess.run(["ffmpeg", "-v", "error", "-i", path, "-map", "0:v:0", "-fps_mode", "passthrough", "-f",
+                          "framemd5", "-"], capture_output=True, check=True, text=True).stdout
+    return [x.split(",")[-1].strip() for x in out.splitlines() if x[0] != "#"]
+
+
+@pytest.mark.parametrize("src,out,video", [
+    ("mkv", "mkv", "libx264 -bf 3"), ("mkv", "mp4", "libx264 -bf 3"), ("mp4", "mp4", "libx264 -bf 3"),
+    ("mp4", "mkv", "libx264 -bf 0"), ("ts", "ts", "libx264 -bf 3"), ("ts", "mp4", "libx264 -bf 3"),
+    ("mkv", "mkv", "libx265 -bf 3 -x265-params log-level=none:open-gop=0"), ("avi", "avi", "mpeg4 -bf 2"),
+    ("mkv", "mov", "prores_ks"), ("flv", "flv", "libx264 -bf 3")])
+def test_cut_without_encoding(caps, tmp_path, src, out, video):
+    from transcode_everything.caps import learn_container
+    for c in (src, out):
+        learn_container(caps, caps.container(c))
+    clip = tmp_path / f"src.{src}"
+    sound = "mp2" if src == "avi" else "aac"
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=320x180:r=24:d=10", "-f", "lavfi", "-i",
+                    "sine=d=10:r=48000", "-pix_fmt", "yuv422p10le" if "prores" in video else "yuv420p", "-c:v",
+                    *video.split(), "-g", "48", "-sc_threshold", "0", "-c:a", sound, clip], check=True)
+    whole = frames(clip)
+    for start in (5.0, 4.05):  # far from a keyframe, and just after one
+        p = make(caps, clip, out, tmp_path)
+        P.set_no_encode(caps, p, True)
+        p.start, p.end = start, 8.0
+        assert {t.action for t in p.tracks} == {"copy"} and p.container.id == out
+        P.settle(p)
+        p.start = p.begin if start < 5 else start  # exactly on one
+        P.settle(p)
+        first = (120 if start == 5 else 97) if "prores" in video else 96
+        assert abs(p.begin - first / 24) < 0.1, p.begin
+        r = Runner(caps, p).run()
+        assert r.warnings == [], r.log
+        got = frames(r.output)
+        assert whole.index(got[0]) == first, (start, whole.index(got[0]))
+        assert abs(whole.index(got[-1]) - 191) <= 6 and probe(r.output).streams[0].codec == p.tracks[0].stream.codec
+        at = [float(s.raw.get("start_time", 0)) for s in probe(r.output).streams]
+        assert abs(at[0] - at[1]) < 0.2, at
+
+
+def test_no_encode_picks_a_format_and_can_be_undone(caps, clips, tmp_path):
+    p = make(caps, clips / "movie.mkv", "webm", tmp_path, codec="av1", quality=40)
+    was = [(t.action, t.codec, t.quality) for t in p.tracks]
+    P.set_no_encode(caps, p, True)
+    assert p.container.id == "mkv" and {t.action for t in p.tracks} == {"copy"}
+    p.container = caps.container("webm")
+    P.autofit(caps, p)
+    assert "encode" not in {t.action for t in p.tracks}
+    with pytest.raises(P.PlanError, match="without re-encoding"):
+        P.check(caps, p)
+    P.set_no_encode(caps, p, False)
+    assert p.container.id == "webm" and [(t.action, t.codec, t.quality) for t in p.tracks] == was
+
+
 def test_second_file_can_add_tracks(caps, clips, tmp_path):
     p = make(caps, clips / "av1.webm", "mkv", tmp_path)
     extra = probe(str(clips / "song.flac"))
@@ -232,6 +287,11 @@ def test_parse_time():
     for bad in ("abc", "1:2:3:4", "-5"):
         with pytest.raises(ValueError):
             parse_time(bad)
+
+
+def test_exact_time():
+    assert [exact_time(x) for x in (3723.512, 90, 1.5, 59.9996)] == ["1:02:03.512", "1:30", "0:01.5", "1:00"]
+    assert parse_time(exact_time(12345.678)) == 12345.678
 
 
 def test_falls_back_when_the_gpu_cannot_decode(caps, clips, tmp_path, monkeypatch):

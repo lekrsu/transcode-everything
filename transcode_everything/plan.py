@@ -8,9 +8,8 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from .caps import DEVICE_NAME, Caps, device_args
-from .formats import (DEFAULT_CODECS, LOSSLESS_AUDIO, Container, codec_name, default_audio_kbps, encoder_label, family,
-                      knobs)
-from .probe import Media, Stream, human_time
+from .formats import (DEFAULT_CODECS, LOSSLESS_AUDIO, Container, codec_name, default_audio_kbps, family, knobs)
+from .probe import Media, Stream, exact_time, human_time, keyframe_before
 
 
 class PlanError(Exception):
@@ -63,6 +62,9 @@ class Plan:
     decode: str = "auto"  # auto | cpu
     start: float | None = None
     end: float | None = None
+    no_encode: bool = False  # trim only: every track is copied or left out
+    before: tuple = ()  # the choices to return to when no_encode is switched off
+    keyframe: tuple = ()  # (wanted start, stream, where a copy really starts), see settle()
     chapters: bool = True
     metadata: bool = True
     out_dir: str = ""
@@ -73,7 +75,36 @@ class Plan:
     def duration(self) -> float:
         total = self.media.duration
         end = min(self.end, total) if self.end and total else (self.end or total)
-        return max(0.0, end - (self.start or 0))
+        return max(0.0, end - self.begin)
+
+    @property
+    def copied_video(self):
+        """The track that decides where a cut can start: copied video starts at a keyframe."""
+        return next((t for t in self.tracks if t.type == "video" and t.action == "copy"), None)
+
+    @property
+    def settled(self) -> bool:
+        t = self.copied_video
+        return not (self.start and t) or self.keyframe[:2] == (self.start, id(t.stream))
+
+    @property
+    def begin(self) -> float:
+        """Where the result really starts."""
+        if self.start and self.copied_video and self.settled and self.keyframe[2] is not None:
+            return self.keyframe[2]
+        return self.start or 0
+
+    @property
+    def seek(self) -> float:
+        """What to give FFmpeg as -ss."""
+        t = self.copied_video
+        if not self.begin or not t or not self.settled or self.keyframe[2] is None:
+            return self.begin
+        # With B-frames FFmpeg seeks 3/23 s too early on purpose, which would land on the keyframe
+        # before. MP4 is exempt, and MPEG streams have no index and need the head start.
+        early = (t.media.format not in ("MP4 / MOV", "MPEG-TS", "MPEG")
+                 and any(s.raw.get("has_b_frames") for s in t.media.streams if s.type == "video"))
+        return self.begin + (0.1305 if early else 0)
 
     @property
     def files(self) -> list:
@@ -82,6 +113,18 @@ class Plan:
             if t.media not in seen:
                 seen.append(t.media)
         return seen or [self.media]
+
+
+def settle(plan: Plan) -> None:
+    """Find out where a copied video can really start. Reads the file, so not for the window's thread."""
+    start, t = plan.start, plan.copied_video  # read once: the window may change them meanwhile
+    if start and t and not plan.settled:
+        plan.keyframe = (start, id(t.stream), keyframe_before(t.media, t.stream, start))
+
+
+def seconds(x: float) -> str:
+    """Never rounded: a hair too early would mean another keyframe."""
+    return f"{x:.6f}".rstrip("0").rstrip(".")
 
 
 # ---- choosing -----------------------------------------------------------
@@ -129,6 +172,8 @@ def autofit(caps: Caps, plan: Plan) -> None:
                 taken.add(kind)
             continue
         t.note = ""
+        if plan.no_encode and t.action in ("encode", "burn"):
+            t.action = "copy"
         if kind in ("cover", "attachment", "data"):
             keep = {"cover": bool(c.cover) and s.codec in ("mjpeg", "png"), "attachment": c.muxer == "matroska",
                     "data": False}[kind]
@@ -144,6 +189,10 @@ def autofit(caps: Caps, plan: Plan) -> None:
         if caps.fits(s.codec, c) and c.kind != "image":
             t.action = "copy"
             taken.add(kind)
+            continue
+        if plan.no_encode:
+            t.action = "drop"
+            t.note = f"{c.label} cannot hold {codec_name(s.codec)} without converting it"
             continue
         want = "" if s.bitmap else pick_codec(caps, c, kind)
         if not want:
@@ -165,6 +214,34 @@ def new_plan(caps: Caps, media: Media, container: Container) -> Plan:
     return plan
 
 
+def set_no_encode(caps: Caps, plan: Plan, on: bool) -> None:
+    """Copy everything, so that only the length changes. Switching it off restores the earlier choices."""
+    if on == plan.no_encode:
+        return
+    plan.no_encode = on
+    if not on:
+        container, old = plan.before or (plan.container, [])
+        plan.before = ()
+        for t, was in old:
+            t.__dict__.update(was)
+        if old:
+            plan.container = container
+        autofit(caps, plan)
+        return
+    plan.before = (plan.container, [(t, dict(t.__dict__)) for t in plan.tracks])
+    # Stay with the chosen format if it takes every track, else the format of the source, else MKV.
+    real = [t.stream.codec for t in plan.tracks if t.type in ("video", "audio", "subtitle") and t.action != "drop"]
+    known = {x.id: x for x in caps.containers()}
+    ext = Path(plan.media.path).suffix[1:].lower()
+    options = [plan.container, known.get({"m4v": "mp4", "jpeg": "jpg", "mts": "m2ts"}.get(ext, ext)), known.get("mkv")]
+    plan.container = next((x for x in options if x and x.kind in ("video", "audio", "other") and x.id in caps.d["mux"]
+                           and all(caps.fits(k, x) for k in real)), plan.container)
+    for t in plan.tracks:
+        if t.action in ("encode", "burn"):
+            t.auto, t.action = True, "copy"
+    autofit(caps, plan)
+
+
 GOALS = {
     "remux": "Change the format only, keep quality",
     "compatible": "Play on anything (MP4, H.264, AAC)",
@@ -177,6 +254,7 @@ GOALS = {
 
 def apply_goal(caps: Caps, plan: Plan, goal: str) -> None:
     cid = {"compatible": "mp4", "small": "mkv", "edit": "mov", "archive": "mkv", "audio": "m4a"}.get(goal)
+    plan.no_encode, plan.before = False, ()
     if cid:
         plan.container = caps.container(cid)
     for t in plan.tracks:
@@ -202,6 +280,7 @@ def apply_goal(caps: Caps, plan: Plan, goal: str) -> None:
 def copy_settings(caps: Caps, src: Plan, dst: Plan) -> None:
     """Use one file's choices for another: first video like first video, and so on."""
     dst.container, dst.decode = src.container, src.decode
+    dst.no_encode, dst.before = src.no_encode, ()
     dst.chapters, dst.metadata, dst.extra = src.chapters, src.metadata, src.extra
     seen: dict = {}
     keep = ("media", "stream", "lang", "title", "default", "crop", "note")
@@ -293,7 +372,7 @@ def _filters(caps: Caps, plan: Plan, t: Track, links: dict) -> tuple:
         a += [f"sidedata=mode=delete:type={x}" for x in ("MASTERING_DISPLAY_METADATA", "CONTENT_LIGHT_LEVEL")]
     for sub in plan.tracks:
         if sub.action == "burn" and not sub.stream.bitmap and is_burn_target(plan, t):
-            shift = plan.start or 0
+            shift = plan.seek
             f = f"subtitles=filename={links[id(sub.media)]}:si={sub.stream.type_index}"
             b.append(f"setpts=PTS+{shift}/TB,{f},setpts=PTS-{shift}/TB" if shift else f)
     if t.rotate:
@@ -332,6 +411,11 @@ class Job:
 def check(caps: Caps, plan: Plan) -> list:
     """Raise PlanError for things that cannot work; return warnings for the rest."""
     c, warn = plan.container, []
+    if plan.no_encode and c.kind in ("video", "image"):
+        for t in plan.tracks:
+            if t.type == "video" and t.auto and t.action == "drop" and (c.kind == "image" or not caps.fits(t.stream.codec, c)):
+                raise PlanError(f"{c.label} cannot take this {codec_name(t.stream.codec)} video without re-encoding. "
+                                "Pick another format, or allow re-encoding.")
     live = [t for t in plan.tracks if t.action in ("copy", "encode")]
     if not [t for t in live if t.type in ("video", "audio", "subtitle")]:
         raise PlanError("Nothing is left to save. Keep at least one track.")
@@ -354,8 +438,14 @@ def check(caps: Caps, plan: Plan) -> list:
         warn.append("Burned-in subtitles can look very bright on HDR video.")
     if burns and not caps.d["filters"].get("subtitles") and any(not b.stream.bitmap for b in burns):
         raise PlanError("This FFmpeg was built without libass, so it cannot burn in text subtitles.")
-    if plan.start and any(t.type == "video" and t.action == "copy" for t in live):
-        warn.append("Copied video can only be cut at a keyframe, so it may start a little early.")
+    if plan.start and plan.copied_video:
+        if plan.copied_video.media.format == "MPEG":
+            warn.append("MPG files cannot be cut cleanly without converting: the first moments of sound may be damaged.")
+        if not plan.settled or plan.keyframe[2] is None:
+            warn.append("Copied video can only be cut at a keyframe, so it may start a little early.")
+        elif plan.start - plan.begin > 0.002:
+            warn.append(f"Starts at {exact_time(plan.begin)} instead of {exact_time(plan.start)}: copied video can only "
+                        "start at a keyframe. To start exactly, convert the video.")
     for t in live:
         if t.type == "video" and t.action == "encode":
             if t.stream.hdr and t.hdr == "keep" and not deep(caps, t):
@@ -485,6 +575,7 @@ def build(caps: Caps, plan: Plan, workdir: str, output: str = "", force_cpu_deco
         if users and fam in ("vaapi", "cuda") and all(plain):
             on_gpu.add(id(m))
 
+    cut = plan.copied_video if plan.settled else None
     fams = [f for f in dict.fromkeys(decode.values()) if f]
     uploads = [f for f in dict.fromkeys(family(t.encoder) for t in encoded) if f in ("vaapi", "vulkan")]
     if len(uploads) > 1:
@@ -501,9 +592,12 @@ def build(caps: Caps, plan: Plan, workdir: str, output: str = "", force_cpu_deco
             head += ["-hwaccel", fam, "-hwaccel_device", DEVICE_NAME[fam]]
             if id(m) in on_gpu:
                 head += ["-hwaccel_output_format", fam]
-        if plan.start:
-            head += ["-ss", f"{plan.start:g}"]
+        if plan.seek:
+            if cut and cut.media is m:
+                head += ["-noaccurate_seek"]  # or converted sound would start later than the picture
+            head += ["-ss", seconds(plan.seek)]
         head += ["-i", links[id(m)]]
+    length = seconds(max(0.001, plan.duration - (plan.seek - plan.begin)))
     number = {id(m): i for i, m in enumerate(files)}
 
     def one(passno: int) -> list:
@@ -562,7 +656,7 @@ def build(caps: Caps, plan: Plan, workdir: str, output: str = "", force_cpu_deco
                 opts += [f"-bsf:{n}", "extract_extradata"]
             if t.type == "subtitle" and (plan.start or plan.end is not None):
                 # A line showing across a cut would otherwise shift or lengthen the whole file.
-                stop = f"{plan.duration:g}/TB-max(PTS\\,0)"
+                stop = f"{length}/TB-max(PTS\\,0)"
                 opts += [f"-bsf:{n}", "setts=pts=max(PTS\\,0):dts=max(DTS\\,0):"
                          f"duration=max(1\\,min(DURATION+min(PTS\\,0)\\,{stop}))"]
             if passno != 1:
@@ -572,7 +666,7 @@ def build(caps: Caps, plan: Plan, workdir: str, output: str = "", force_cpu_deco
         if graph:
             maps = ["-filter_complex", ";".join(graph)] + maps
         if passno == 1:
-            return head + maps + opts + (["-t", f"{plan.duration:g}"] if plan.end else []) + ["-f", "null", "-"]
+            return head + maps + opts + (["-t", length] if plan.end is not None else []) + ["-f", "null", "-"]
         covers = [t for t in live if t.type == "cover"] if c.cover == "attach" else []
         for i, t in enumerate(covers):
             jpeg = t.stream.codec == "mjpeg"
@@ -582,7 +676,9 @@ def build(caps: Caps, plan: Plan, workdir: str, output: str = "", force_cpu_deco
             n += 1
         tail = ["-map_metadata", "0" if plan.metadata else "-1", "-map_chapters", "0" if plan.chapters else "-1"]
         if plan.end is not None:
-            tail += ["-t", f"{plan.duration:g}"]
+            tail += ["-t", length]
+        if plan.seek and cut:
+            tail += ["-avoid_negative_ts", "make_zero"]  # else MP4 players skip the first frames
         tail += ["-max_muxing_queue_size", "4096", "-strict", "-2", *c.args]
         if c.kind == "image":
             tail += ["-frames:v", "1"] + (["-update", "1"] if c.muxer == "image2" else ["-still-picture", "1"]

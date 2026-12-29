@@ -24,8 +24,9 @@ from .cards import TrackCard, combo, dim, fill
 from .formats import MAIN_CODECS, NORMAL_FORMATS, codec_name, encoder_label, family
 from .packages import advise
 from .picker import Choice, Picker
-from .probe import detect_crop, human_size, human_time, parse_time, probe
+from .probe import detect_crop, exact_time, human_size, human_time, parse_time, probe
 from .runner import Cancelled, Runner
+from .timeline import Timeline
 
 GROUPS = [("video", "Video"), ("audio", "Audio"), ("image", "Pictures"), ("subtitle", "Subtitles"), ("other", "Everything else")]
 
@@ -106,6 +107,7 @@ class Window(QMainWindow):
         self.caps = None
         self.items: list = []
         self.runner = self.active = None
+        self.settling = False
         self.queue: list = []
         self.waiting = list(files)
         self.preview_dir = tempfile.TemporaryDirectory(prefix="transcode-preview-")
@@ -258,6 +260,39 @@ class Window(QMainWindow):
         self.scroll.setFrameShape(QScrollArea.Shape.NoFrame)
         inner.addWidget(self.scroll, 1)
 
+        trim = QGroupBox("Trim")
+        tb = QVBoxLayout(trim)
+        cut = QHBoxLayout()
+        self.t0, self.t1 = QLineEdit(), QLineEdit()
+        self.t0.setPlaceholderText("Start")
+        self.t1.setPlaceholderText("End")
+        self.timeline = Timeline()
+        self.timeline.changed.connect(self.trimmed)
+        for e in (self.t0, self.t1):
+            e.setToolTip("Such as 1:30, 1:02:03.5 or 90. Empty means the whole file.")
+            e.setFixedWidth(105)
+            e.textEdited.connect(self.times)
+        cut.addWidget(self.t0)
+        cut.addWidget(self.timeline, 1)
+        cut.addWidget(self.t1)
+        cut.insertStretch(2)  # keeps the end at the right when there is no timeline
+        tb.addLayout(cut)
+        low = QHBoxLayout()
+        self.no_encode = QCheckBox("Trim without re-encoding")
+        self.no_encode.setToolTip("Fast, and keeps the exact quality: every track is copied.\n"
+                                  "Video can then only start at a keyframe, often a few seconds apart,\n"
+                                  "so the result may start a little before the time you choose.")
+        self.no_encode.toggled.connect(self.set_no_encode)
+        self.kept = dim(QLabel())
+        self.whole = QPushButton("Whole file")
+        self.whole.clicked.connect(lambda: self.trimmed(None, None))
+        low.addWidget(self.no_encode)
+        low.addStretch(1)
+        low.addWidget(self.kept)
+        low.addWidget(self.whole)
+        tb.addLayout(low)
+        inner.addWidget(trim)
+
         out = QHBoxLayout()
         self.dir_btn = QPushButton(QIcon.fromTheme("folder"), "")
         self.dir_btn.clicked.connect(self.pick_dir)
@@ -280,14 +315,6 @@ class Window(QMainWindow):
         self.adv.hide()
         inner.addWidget(self.adv)
         form = QFormLayout(self.adv)
-        cut = QHBoxLayout()
-        self.t0, self.t1 = QLineEdit(), QLineEdit()
-        self.t0.setPlaceholderText("Start, such as 1:30")
-        self.t1.setPlaceholderText("End")
-        for e in (self.t0, self.t1):
-            e.textEdited.connect(self.times)
-            cut.addWidget(e)
-        form.addRow("Only a part", cut)
         self.decode = combo([("auto", "GPU when it can"), ("cpu", "CPU only")])
         self.decode.currentIndexChanged.connect(lambda _: self.edit(decode=self.decode.currentData()))
         form.addRow("Read video with", self.decode)
@@ -441,8 +468,9 @@ class Window(QMainWindow):
         self.format.set_choices(groups, p.container.id)
         self.all_btn.setVisible(len(self.items) > 1)
         self.name.setText(p.out_name)
-        for w, v in ((self.t0, p.start), (self.t1, p.end)):
-            w.setText("" if v is None else f"{v:g}" if v % 1 else human_time(v))
+        self.show_times(p)
+        self.timeline.setVisible(bool(p.media.duration) and any(s.type in ("video", "audio") for s in p.media.streams))
+        self.timeline.set_media(p.media)
         for w, v in ((self.meta, p.metadata), (self.chap, p.chapters)):
             w.blockSignals(True)
             w.setChecked(v)
@@ -466,6 +494,8 @@ class Window(QMainWindow):
         it = self.item()
         if it and it.state in ("done", "failed", "stopped"):
             it.result = None
+        if it and it.plan.no_encode and any(t.action in ("encode", "burn") for t in it.plan.tracks):
+            it.plan.no_encode, it.plan.before = False, ()  # a track was set to be converted after all
         if it and it is not self.active:
             it.set("ready")
         self.refresh()
@@ -483,6 +513,33 @@ class Window(QMainWindow):
             self.warn.setText(str(e))
             return
         self.edit(start=a, end=b)
+
+    def show_times(self, p):
+        for w, v in ((self.t0, p.start), (self.t1, p.end)):
+            w.setText("" if v is None else exact_time(v))
+
+    def trimmed(self, start, end):
+        if self.item():
+            self.edit(start=start, end=end)
+            self.show_times(self.item().plan)
+
+    def set_no_encode(self, on):
+        if self.item():
+            P.set_no_encode(self.caps, self.item().plan, on)
+            self.touched()
+            self.show_item()
+
+    def settle(self, it):
+        """Look up where a copied video can really start, without holding up the window."""
+        if self.settling or it.plan.settled or it is self.active:
+            return
+        self.settling = True
+
+        def found(_):
+            self.settling = False
+            if self.item():
+                self.refresh()  # also looks again if the start has moved since
+        Worker(lambda: P.settle(it.plan), found, lambda _: setattr(self, "settling", False))
 
     def refresh(self):
         it = self.item()
@@ -506,6 +563,15 @@ class Window(QMainWindow):
             self.command.setPlainText("")
             self.warn.setText(f"<b>{e}</b>")
         self.warn.setVisible(bool(self.warn.text()))
+        self.settle(it)
+        self.timeline.set_range(p.start, p.end, p.begin)
+        self.no_encode.blockSignals(True)
+        self.no_encode.setChecked(p.no_encode)
+        self.no_encode.blockSignals(False)
+        cut = p.start is not None or p.end is not None
+        self.whole.setVisible(cut)
+        self.kept.setText(f"Keeps {exact_time(p.duration)} of {exact_time(p.media.duration)}"
+                          if cut and p.media.duration else "")
         self.show_outcome(it)
         self.buttons()
 
