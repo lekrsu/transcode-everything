@@ -191,3 +191,22 @@ def probe(path: str) -> Media:
         video[0].bitrate = max(0, _int(fmt.get("bit_rate")) - rest)
     return Media(path, names.get(fmt["format_name"], fmt["format_name"].split(",")[0].upper()), duration, size,
                  _int(fmt.get("bit_rate")), streams, len(data.get("chapters", [])))
+
+
+def detect_crop(media: Media, stream: Stream) -> str:
+    """Find black bars. Returns 'w:h:x:y', or '' when there are none."""
+    areas = []
+    for f in (0.15, 0.35, 0.5, 0.65, 0.85):
+        _, _, err = run(["ffmpeg", "-hide_banner", "-nostdin", "-ss", f"{media.duration * f:.2f}", "-i",
+                         "file:" + media.path, "-map", f"0:{stream.index}", "-frames:v", "12", "-vf",
+                         "cropdetect=limit=0.1:round=2:reset=0", "-f", "null", "-"], timeout=60)
+        found = re.findall(r"crop=(\d+):(\d+):(\d+):(\d+)", err)
+        if found:
+            areas.append([int(x) for x in found[-1]])
+    if not areas:
+        return ""
+    # The largest area seen in any scene, so a dark scene cannot cut into the picture.
+    x, y = min(a[2] for a in areas), min(a[3] for a in areas)
+    w, h = max(a[2] + a[0] for a in areas) - x, max(a[3] + a[1] for a in areas) - y
+    full = (stream.height, stream.width) if stream.rotation in (90, 270) else (stream.width, stream.height)
+    return "" if w < 16 or h < 16 or (full[0] - w < 4 and full[1] - h < 4) else f"{w}:{h}:{x}:{y}"

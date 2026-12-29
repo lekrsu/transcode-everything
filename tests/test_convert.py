@@ -220,11 +220,37 @@ def test_copy_settings(caps, clips, tmp_path):
     go(caps, b)
 
 
+def test_quick_choices_do_not_leak_into_each_other(caps, clips, tmp_path):
+    p = make(caps, clips / "movie.mkv", "mkv", tmp_path)
+    P.apply_goal(caps, p, "compatible")
+    P.apply_goal(caps, p, "small")
+    assert [s.channels for s in of(go(caps, p), "audio")] == [6, 1]
+
+
 def test_parse_time():
     assert parse_time("1:02:03.5") == 3723.5 and parse_time("90") == 90 and parse_time(" ") is None
     for bad in ("abc", "1:2:3:4", "-5"):
         with pytest.raises(ValueError):
             parse_time(bad)
+
+
+def test_falls_back_when_the_gpu_cannot_decode(caps, clips, tmp_path, monkeypatch):
+    if "h264_vaapi" not in caps.encoders("h264"):
+        pytest.skip("needs VAAPI")
+    subprocess.run(["ffmpeg", "-v", "error", "-i", clips / "av1.webm", "-c:v", "mpeg2video", "-c:a", "copy",
+                    tmp_path / "old.mkv"], check=True)
+    monkeypatch.setattr(type(caps), "decoder_for", lambda *a: "vaapi")  # a wrong promise: no MPEG-2 on this GPU
+    r = Runner(caps, make(caps, tmp_path / "old.mkv", "mp4", tmp_path, codec="h264", encoder="h264_vaapi")).run()
+    assert probe(r.output).streams[0].codec == "h264" and "CPU did" in r.warnings[0]
+
+
+def test_black_bars(caps, tmp_path):
+    from transcode_everything.probe import detect_crop
+    for name, vf in (("bars", "pad=640:360:0:46"), ("full", "scale=640:360")):
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=640x268:d=3", "-vf", vf, "-c:v",
+                        "ffv1", tmp_path / f"{name}.mkv"], check=True)
+    m = [probe(str(tmp_path / f"{n}.mkv")) for n in ("bars", "full")]
+    assert [detect_crop(x, x.streams[0]) for x in m] == ["640:268:0:46", ""]
 
 
 def test_families():

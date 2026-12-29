@@ -1,0 +1,19 @@
+#!/bin/sh
+# Adds Transcode Everything to the application menu and to "Open with", for this user only.
+# Undo with: ./install-launcher --remove
+here=$(cd "$(dirname "$0")" && pwd)
+apps="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
+file="$apps/transcode-everything.desktop"
+if [ "$1" = "--remove" ]; then rm -f "$file"; echo "Removed $file"; exit; fi
+mkdir -p "$apps"
+cat > "$file" <<EOF
+[Desktop Entry]
+Type=Application
+Name=Transcode Everything
+Comment=Convert video, audio, pictures and subtitles
+Exec="$here/transcode-everything" %F
+Icon=video-x-generic
+Categories=AudioVideo;AudioVideoEditing;
+MimeType=video/mp4;video/x-matroska;video/webm;video/quicktime;video/x-msvideo;video/mp2t;audio/mpeg;audio/flac;audio/mp4;audio/ogg;audio/x-wav;
+EOF
+echo "Added $file"

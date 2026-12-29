@@ -1,0 +1,802 @@
+"""The window."""
+from __future__ import annotations
+
+import argparse
+import mimetypes
+import os
+import shlex
+import sys
+import tempfile
+import threading
+import traceback
+
+from PySide6.QtCore import QEvent, QObject, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import QDesktopServices, QFont, QFontDatabase, QIcon, QKeySequence, QShortcut
+from PySide6.QtWidgets import (QAbstractSlider, QAbstractSpinBox, QApplication, QCheckBox, QComboBox, QDialog,
+                               QDialogButtonBox, QFileDialog, QFormLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel,
+                               QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMenu, QMessageBox, QPlainTextEdit,
+                               QProgressBar, QPushButton, QScrollArea, QSplitter, QStackedWidget, QTabWidget, QToolButton,
+                               QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
+
+from . import caps as C
+from . import plan as P
+from .cards import TrackCard, combo, dim, fill
+from .formats import MAIN_CODECS, codec_name, encoder_label, family
+from .packages import advise
+from .probe import detect_crop, human_size, human_time, parse_time, probe
+from .runner import Cancelled, Runner
+
+GROUPS = [("video", "Video"), ("audio", "Audio"), ("image", "Pictures"), ("subtitle", "Subtitles"), ("other", "Everything else")]
+
+
+class Worker(QObject):
+    """Runs a function in a thread and brings the answer back to the window."""
+    done, failed, step = Signal(object), Signal(object), Signal(object)
+    alive: set = set()
+
+    def __init__(self, fn, done, failed=None, step=None):
+        super().__init__()
+        Worker.alive.add(self)
+        self.done.connect(done)
+        if step:
+            self.step.connect(step)
+        self.failed.connect(failed or (lambda e: traceback.print_exception(e)))
+        for sig in (self.done, self.failed):
+            sig.connect(lambda _: Worker.alive.discard(self))
+
+        def go():
+            try:
+                result = fn(self.step.emit) if step else fn()
+            except BaseException as e:  # noqa: BLE001 - shown to the user
+                self.failed.emit(e)
+            else:
+                self.done.emit(result)
+        threading.Thread(target=go, daemon=True).start()
+
+
+class NoWheel(QObject):
+    """Scrolling the page must not change a setting under the pointer."""
+
+    def eventFilter(self, w, e):
+        if e.type() == QEvent.Type.Wheel and isinstance(w, (QComboBox, QAbstractSpinBox, QAbstractSlider)) \
+                and not w.inherits("QScrollBar") and not w.hasFocus():
+            e.ignore()
+            return True
+        return False
+
+
+class Item:
+    """One file in the list."""
+
+    def __init__(self, plan: P.Plan):
+        self.plan, self.state, self.text, self.detail, self.result = plan, "ready", "", "", None
+        self.row = QListWidgetItem()
+        self.widget = QWidget()
+        box = QVBoxLayout(self.widget)
+        box.setContentsMargins(8, 6, 8, 6)
+        box.setSpacing(2)
+        self.title, self.status, self.bar = QLabel(plan.media.name), QLabel(), QProgressBar()
+        self.title.setToolTip(plan.media.path)
+        self.title.setMinimumWidth(20)
+        self.bar.setTextVisible(False)
+        self.bar.setFixedHeight(5)
+        self.bar.hide()
+        for w in (self.title, dim(self.status), self.bar):
+            box.addWidget(w)
+        self.set("ready")
+
+    def set(self, state, text="", detail=""):
+        self.state, self.text, self.detail = state, text, detail
+        p = self.plan
+        verb = {t.action for t in p.tracks if t.type == "video"} or {t.action for t in p.tracks if t.type == "audio"}
+        plan = f"{p.media.format} → {p.container.ext.upper()}" + ("" if "encode" in verb else ", no quality loss")
+        self.status.setText({"ready": plan, "working": "Converting…", "done": "Done", "failed": "Failed",
+                             "stopped": "Stopped"}[state])
+        self.bar.setVisible(state == "working")
+        self.row.setSizeHint(self.widget.sizeHint())
+
+
+class Window(QMainWindow):
+    def __init__(self, files=()):
+        super().__init__()
+        self.setWindowTitle("Transcode Everything")
+        self.resize(1120, 760)
+        self.setAcceptDrops(True)
+        self.caps = None
+        self.items: list = []
+        self.runner = self.active = None
+        self.queue: list = []
+        self.waiting = list(files)
+        self.preview_dir = tempfile.TemporaryDirectory(prefix="transcode-preview-")
+        self._build()
+        cached = C.cached()
+        QTimer.singleShot(0, lambda: self.ready(cached) if cached else self.scan())
+
+    # ---- layout --------------------------------------------------------------
+    def _build(self):
+        root = QWidget()
+        self.setCentralWidget(root)
+        outer = QVBoxLayout(root)
+        top = QHBoxLayout()
+        self.add_btn = QPushButton(QIcon.fromTheme("list-add"), "Add files")
+        self.add_btn.clicked.connect(self.pick_files)
+        self.remove_btn = QPushButton(QIcon.fromTheme("list-remove"), "Remove")
+        self.remove_btn.clicked.connect(self.remove_current)
+        self.machine = QPushButton(QIcon.fromTheme("cpu"), "Checking this computer…")
+        self.machine.setFlat(True)
+        self.machine.setToolTip("What this computer can decode and encode")
+        self.machine.clicked.connect(self.show_machine)
+        for w in (self.add_btn, self.remove_btn):
+            top.addWidget(w)
+        top.addStretch(1)
+        top.addWidget(self.machine)
+        outer.addLayout(top)
+
+        self.pages = QStackedWidget()
+        outer.addWidget(self.pages, 1)
+        wait = QWidget()
+        box = QVBoxLayout(wait)
+        box.addStretch(1)
+        self.scan_text = QLabel("Checking what this computer can do. This happens once.")
+        self.scan_text.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.scan_bar = QProgressBar()
+        box.addWidget(self.scan_text)
+        box.addWidget(self.scan_bar)
+        self.scan_help = QLabel()
+        self.scan_help.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.scan_help.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        box.addWidget(self.scan_help)
+        box.addStretch(1)
+        self.pages.addWidget(wait)
+
+        drop = QPushButton("Drop files here, or click to choose\n\nVideo, audio, pictures or subtitles")
+        drop.setFlat(True)
+        f = drop.font()
+        f.setPointSizeF(f.pointSizeF() * 1.5)
+        drop.setFont(f)
+        drop.setSizePolicy(drop.sizePolicy().Policy.Expanding, drop.sizePolicy().Policy.Expanding)
+        drop.clicked.connect(self.pick_files)
+        self.pages.addWidget(drop)
+
+        split = QSplitter()
+        self.list = QListWidget()
+        self.list.setMinimumWidth(200)
+        self.list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.list.currentRowChanged.connect(lambda _: self.show_item())
+        split.addWidget(self.list)
+        split.addWidget(self._editor())
+        split.setStretchFactor(1, 1)
+        split.setSizes([250, 870])
+        self.pages.addWidget(split)
+
+        bottom = QHBoxLayout()
+        self.total = QProgressBar()
+        self.total.setVisible(False)
+        self.info = QLabel()
+        self.pause_btn = QPushButton("Pause", checkable=True)
+        self.pause_btn.toggled.connect(self.pause)
+        self.stop_btn = QPushButton("Stop")
+        self.stop_btn.clicked.connect(self.stop)
+        self.start_btn = QPushButton(QIcon.fromTheme("media-playback-start"), "Convert")
+        self.start_btn.setDefault(True)
+        self.start_btn.clicked.connect(self.start)
+        bottom.addWidget(self.info, 1)
+        bottom.addWidget(self.total, 1)
+        for w in (self.pause_btn, self.stop_btn, self.start_btn):
+            bottom.addWidget(w)
+        outer.addLayout(bottom)
+        QShortcut(QKeySequence.StandardKey.Open, self, self.pick_files)
+        QShortcut(QKeySequence.StandardKey.Delete, self.list, self.remove_current,
+                  context=Qt.ShortcutContext.WidgetShortcut)
+        self.buttons()
+
+    def _editor(self):
+        w = QWidget()
+        box = QVBoxLayout(w)
+        box.setContentsMargins(8, 0, 0, 0)
+        self.title = QLabel()
+        f = QFont(self.title.font())
+        f.setPointSizeF(f.pointSizeF() * 1.3)
+        f.setBold(True)
+        self.title.setFont(f)
+        self.title.setWordWrap(True)
+        self.about = dim(QLabel())
+        box.addWidget(self.title)
+        box.addWidget(self.about)
+
+        self.outcome = QGroupBox()
+        ob = QHBoxLayout(self.outcome)
+        self.outcome_text = QLabel()
+        self.outcome_text.setWordWrap(True)
+        self.outcome_text.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.play_btn, self.folder_btn, self.log_btn = QPushButton("Play"), QPushButton("Show folder"), QPushButton("Details")
+        self.play_btn.clicked.connect(lambda: self.open(self.item().result.output))
+        self.folder_btn.clicked.connect(lambda: self.open(os.path.dirname(self.item().result.output)))
+        self.log_btn.clicked.connect(self.show_log)
+        ob.addWidget(self.outcome_text, 1)
+        for b in (self.play_btn, self.folder_btn, self.log_btn):
+            ob.addWidget(b)
+        box.addWidget(self.outcome)
+        self.outcome.hide()
+
+        self.form = QWidget()
+        inner = QVBoxLayout(self.form)
+        inner.setContentsMargins(0, 0, 0, 0)
+        box.addWidget(self.form, 1)
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Save as"))
+        self.format = QComboBox()
+        self.format.setMaxVisibleItems(30)
+        self.format.setMinimumWidth(190)
+        self.format.currentIndexChanged.connect(self.format_picked)
+        row.addWidget(self.format)
+        goal = QToolButton(text="Quick choices")
+        goal.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        menu = QMenu(goal)
+        for key, text in P.GOALS.items():
+            menu.addAction(text, lambda k=key: self.goal(k))
+        goal.setMenu(menu)
+        row.addWidget(goal)
+        self.all_btn = QPushButton("Use for all files")
+        self.all_btn.setToolTip("Give every other file these settings")
+        self.all_btn.clicked.connect(self.use_for_all)
+        row.addWidget(self.all_btn)
+        row.addStretch(1)
+        extra = QPushButton("Add tracks from another file")
+        extra.setToolTip("For example a subtitle file or another language")
+        extra.clicked.connect(self.add_tracks)
+        row.addWidget(extra)
+        inner.addLayout(row)
+
+        self.scroll = QScrollArea(widgetResizable=True)
+        self.scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        inner.addWidget(self.scroll, 1)
+
+        out = QHBoxLayout()
+        self.dir_btn = QPushButton(QIcon.fromTheme("folder"), "")
+        self.dir_btn.clicked.connect(self.pick_dir)
+        self.name = QLineEdit()
+        self.name.textEdited.connect(lambda v: self.edit(out_name=v))
+        self.ext = QLabel()
+        self.ext.setMinimumWidth(48)
+        out.addWidget(QLabel("Save in"))
+        out.addWidget(self.dir_btn)
+        out.addWidget(self.name, 1)
+        out.addWidget(self.ext)
+        self.adv_btn = QToolButton(text="Advanced", checkable=True)
+        self.adv_btn.toggled.connect(lambda on: self.adv.setVisible(on))
+        out.addWidget(self.adv_btn)
+        inner.addLayout(out)
+        self.warn = QLabel()
+        self.warn.setWordWrap(True)
+        inner.addWidget(self.warn)
+        self.adv = QWidget()
+        self.adv.hide()
+        inner.addWidget(self.adv)
+        form = QFormLayout(self.adv)
+        cut = QHBoxLayout()
+        self.t0, self.t1 = QLineEdit(), QLineEdit()
+        self.t0.setPlaceholderText("Start, such as 1:30")
+        self.t1.setPlaceholderText("End")
+        for e in (self.t0, self.t1):
+            e.textEdited.connect(self.times)
+            cut.addWidget(e)
+        form.addRow("Only a part", cut)
+        self.decode = combo([("auto", "GPU when it can"), ("cpu", "CPU only")])
+        self.decode.currentIndexChanged.connect(lambda _: self.edit(decode=self.decode.currentData()))
+        form.addRow("Read video with", self.decode)
+        keep = QHBoxLayout()
+        self.meta, self.chap = QCheckBox("Title, date and other tags"), QCheckBox("Chapters")
+        self.meta.toggled.connect(lambda v: self.edit(metadata=v))
+        self.chap.toggled.connect(lambda v: self.edit(chapters=v))
+        keep.addWidget(self.meta)
+        keep.addWidget(self.chap)
+        keep.addStretch(1)
+        form.addRow("Keep", keep)
+        self.extra = QLineEdit()
+        self.extra.setPlaceholderText("Added to the FFmpeg command as written")
+        self.extra.textEdited.connect(lambda v: self.edit(extra=v))
+        form.addRow("Extra options", self.extra)
+        self.command = QPlainTextEdit(readOnly=True)
+        self.command.setFont(QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont))
+        self.command.setFixedHeight(84)
+        form.addRow("Command", self.command)
+        return w
+
+    # ---- this computer ---------------------------------------------------------
+    def scan(self):
+        self.caps = None
+        self.pages.setCurrentIndex(0)
+        self.buttons()
+
+        def step(p):
+            self.scan_text.setText(p[0] + ". This happens once.")
+            self.scan_bar.setMaximum(p[2])
+            self.scan_bar.setValue(p[1])
+
+        def failed(e):
+            self.scan_bar.hide()
+            self.scan_text.setText(str(e))
+            self.machine.setText("Something is missing")
+            self.scan_help.setText("\n".join(f"{a.why}\n{a.command}" for a in advise(None)))
+        self.scan_bar.show()
+        Worker(lambda emit: C.scan(lambda *a: emit(a)), self.ready, failed, step)
+
+    def ready(self, caps):
+        self.caps = caps
+        hw = sorted({codec_name(e["codec"]).split(" ")[0] for n, e in caps.d["encoders"].items()
+                     if e["ok"] and family(n) and e["codec"] in MAIN_CODECS["video"][:4]})
+        self.machine.setText(f"{caps.gpu_name()} · {', '.join(hw)}" if hw else "No GPU encoding · CPU only")
+        self.pages.setCurrentIndex(2 if self.items else 1)
+        files, self.waiting = self.waiting, []
+        self.buttons()
+        self.show_item()
+        if files:
+            self.add(files)
+
+    def show_machine(self):
+        if self.caps or not C.shutil.which("ffmpeg"):
+            d = MachineDialog(self, self.caps)
+            d.exec()
+            if d.rescan and not self.runner:
+                self.scan()
+
+    # ---- files --------------------------------------------------------------------
+    def dragEnterEvent(self, e):
+        if e.mimeData().hasUrls():
+            e.acceptProposedAction()
+
+    def dropEvent(self, e):
+        self.add([u.toLocalFile() for u in e.mimeData().urls() if u.isLocalFile()])
+
+    def pick_files(self):
+        files, _ = QFileDialog.getOpenFileNames(self, "Add files", self.item().plan.out_dir if self.item() else "")
+        self.add(files)
+
+    def add(self, paths):
+        if not self.caps:
+            self.waiting += paths
+            return
+        found = []
+        for p in paths:
+            if os.path.isdir(p):
+                for base, dirs, names in os.walk(p):
+                    dirs.sort()
+                    found += [os.path.join(base, n) for n in sorted(names)
+                              if (mimetypes.guess_type(n)[0] or "").split("/")[0] in ("video", "audio")]
+            else:
+                found.append(p)
+        if not found:
+            return
+
+        def load():
+            good, bad = [], []
+            for p in found:
+                try:
+                    good.append(probe(p))
+                except (ValueError, OSError) as e:
+                    bad.append(f"{os.path.basename(p)}: {e}")
+            return good, bad
+
+        def loaded(r):
+            first = len(self.items)
+            for media in r[0]:
+                kinds = {s.type for s in media.streams}
+                still = "video" in kinds and not media.duration and "audio" not in kinds
+                cid = ("png" if still else "mkv" if "video" in kinds else "mp3" if "audio" in kinds else "srt")
+                if "video" in kinds and not still:
+                    # The other common box, so the first suggestion already does something useful.
+                    cid = "mp4" if not media.path.lower().endswith((".mp4", ".m4v")) else "mkv"
+                it = Item(P.new_plan(self.caps, media, self.caps.container(cid)))
+                self.items.append(it)
+                self.list.addItem(it.row)
+                self.list.setItemWidget(it.row, it.widget)
+            if r[0]:
+                self.pages.setCurrentIndex(2)
+                self.list.setCurrentRow(first)
+            self.buttons()
+            if r[1]:
+                QMessageBox.warning(self, "Some files were not added", "\n".join(r[1][:12]))
+        Worker(load, loaded)
+
+    def remove_current(self):
+        i = self.list.currentRow()
+        if i < 0 or self.items[i] is self.active:
+            return
+        it = self.items.pop(i)
+        if it in self.queue:
+            self.queue.remove(it)
+        self.list.takeItem(i)
+        if not self.items:
+            self.pages.setCurrentIndex(1)
+        self.show_item()
+        self.buttons()
+
+    def item(self):
+        i = self.list.currentRow()
+        return self.items[i] if 0 <= i < len(self.items) else None
+
+    # ---- editor --------------------------------------------------------------------
+    def show_item(self):
+        it = self.item()
+        if not it or not self.caps:
+            return
+        p = it.plan
+        self.title.setText(p.media.name)
+        self.about.setText(p.media.describe())
+        groups = []
+        for kind, _ in GROUPS:
+            if kind == "image" and not any(t.type == "video" for t in p.tracks):
+                continue
+            group = [(c.id, c.label) for c in self.caps.containers() if c.kind == kind]
+            if kind == "other":
+                group.sort(key=lambda x: x[1].lower())
+            groups += ([None] if groups else []) + group
+        fill(self.format, groups, p.container.id)
+        self.all_btn.setVisible(len(self.items) > 1)
+        self.name.setText(p.out_name)
+        for w, v in ((self.t0, p.start), (self.t1, p.end)):
+            w.setText("" if v is None else f"{v:g}" if v % 1 else human_time(v))
+        for w, v in ((self.meta, p.metadata), (self.chap, p.chapters)):
+            w.blockSignals(True)
+            w.setChecked(v)
+            w.blockSignals(False)
+        self.extra.setText(p.extra)
+        fill(self.decode, [("auto", "GPU when it can"), ("cpu", "CPU only")], p.decode)
+        page = QWidget()
+        box = QVBoxLayout(page)
+        box.setContentsMargins(0, 0, 6, 0)
+        for t in p.tracks:
+            card = TrackCard(self.caps, p, t)
+            card.changed.connect(self.touched)
+            card.want_crop.connect(self.find_crop)
+            box.addWidget(card)
+        box.addStretch(1)
+        self.scroll.setWidget(page)
+        self.form.setEnabled(it is not self.active and it not in self.queue)
+        self.refresh()
+
+    def touched(self):
+        it = self.item()
+        if it and it.state in ("done", "failed", "stopped"):
+            it.result = None
+        if it and it is not self.active:
+            it.set("ready")
+        self.refresh()
+
+    def edit(self, **kw):
+        if self.item():
+            for k, v in kw.items():
+                setattr(self.item().plan, k, v)
+            self.touched()
+
+    def times(self):
+        try:
+            a, b = parse_time(self.t0.text()), parse_time(self.t1.text())
+        except ValueError as e:
+            self.warn.setText(str(e))
+            return
+        self.edit(start=a, end=b)
+
+    def refresh(self):
+        it = self.item()
+        if not it:
+            return
+        p = it.plan
+        self.dir_btn.setText(os.path.basename(p.out_dir) or p.out_dir)
+        self.dir_btn.setToolTip(p.out_dir)
+        self.ext.setText("." + p.container.ext)
+        try:
+            warnings = P.check(self.caps, p)
+            work = tempfile.mkdtemp(dir=self.preview_dir.name)
+            job = P.build(self.caps, p, work)
+            text = "\n".join(shlex.join(["file:" + job.output if a == "file:" + job.temp else a for a in cmd])
+                             for _, cmd in job.commands)
+            for i, m in enumerate(p.files):
+                text = text.replace(f"{work}/in{i}", shlex.quote(m.path))
+            self.command.setPlainText(text)
+            self.warn.setText("\n".join(warnings))
+        except P.PlanError as e:
+            self.command.setPlainText("")
+            self.warn.setText(f"<b>{e}</b>")
+        self.warn.setVisible(bool(self.warn.text()))
+        self.show_outcome(it)
+        self.buttons()
+
+    def show_outcome(self, it):
+        r = it.result
+        self.outcome.setVisible(bool(r) or it.state in ("failed", "stopped"))
+        self.play_btn.setVisible(bool(r))
+        self.folder_btn.setVisible(bool(r))
+        self.log_btn.setVisible(bool(it.detail))
+        if r:
+            old = it.plan.media.size
+            change = f", {abs(1 - r.size / old):.0%} {'smaller' if r.size < old else 'larger'}" if old else ""
+            text = f"<b>Saved {os.path.basename(r.output)}</b><br>{human_size(old)} → {human_size(r.size)}{change}" \
+                   f" · took {human_time(r.seconds)}"
+            self.outcome_text.setText("<br>".join([text, *r.warnings]))
+        else:
+            self.outcome_text.setText(f"<b>{it.text}</b>")
+
+    def format_picked(self):
+        it, c = self.item(), self.caps.container(self.format.currentData())
+        it.plan.container = c
+
+        def learned(_):
+            P.autofit(self.caps, it.plan)
+            it.set("ready")
+            it.result = None
+            self.form.setEnabled(True)
+            self.show_item()
+        if c.id in self.caps.d["mux"]:
+            learned(None)
+        else:
+            self.form.setEnabled(False)
+            self.warn.setVisible(True)
+            self.warn.setText(f"Testing what {c.label} can hold…")
+            Worker(lambda: C.learn_container(self.caps, c), learned)
+
+    def goal(self, key):
+        P.apply_goal(self.caps, self.item().plan, key)
+        self.touched()
+        self.show_item()
+
+    def use_for_all(self):
+        src = self.item()
+        others = [i for i in self.items if i is not src and i.state != "working" and i not in self.queue]
+        for it in others:
+            P.copy_settings(self.caps, src.plan, it.plan)
+            it.plan.out_dir = src.plan.out_dir if src.plan.out_dir != os.path.dirname(src.plan.media.path) \
+                else it.plan.out_dir
+            it.result = None
+            it.set("ready")
+        self.info.setText(f"{len(others)} other file{'s' if len(others) != 1 else ''} now use these settings")
+        self.buttons()
+
+    def add_tracks(self):
+        it = self.item()
+        path, _ = QFileDialog.getOpenFileName(self, "Add tracks from another file", os.path.dirname(it.plan.media.path))
+        if not path:
+            return
+
+        def loaded(media):
+            it.plan.tracks += [P.Track(media, s, deinterlace=s.interlaced) for s in media.streams]
+            P.autofit(self.caps, it.plan)
+            self.touched()
+            self.show_item()
+        Worker(lambda: probe(path), loaded, lambda e: QMessageBox.warning(self, "Cannot read this file", str(e)))
+
+    def find_crop(self, card):
+        t = card.t
+
+        def found(crop):
+            t.crop, t.auto = crop, False
+            self.show_item()
+            self.info.setText("Black bars found" if crop else "No black bars found")
+        Worker(lambda: detect_crop(t.media, t.stream), found)
+
+    def pick_dir(self):
+        d = QFileDialog.getExistingDirectory(self, "Save in", self.item().plan.out_dir)
+        if d:
+            self.edit(out_dir=d)
+
+    def open(self, path):
+        QDesktopServices.openUrl(QUrl.fromLocalFile(path))
+
+    def show_log(self):
+        d = QDialog(self)
+        d.setWindowTitle("Details")
+        d.resize(800, 420)
+        box = QVBoxLayout(d)
+        text = QPlainTextEdit(self.item().detail, readOnly=True)
+        text.setFont(QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont))
+        box.addWidget(text)
+        d.exec()
+
+    # ---- converting ------------------------------------------------------------------
+    def buttons(self):
+        busy = self.runner is not None
+        ready = [i for i in self.items if i.state in ("ready", "stopped", "failed")]
+        n = len(ready)
+        self.start_btn.setText(f"Convert {n} files" if n > 1 else "Convert")
+        self.start_btn.setVisible(not busy)
+        self.start_btn.setEnabled(bool(ready) and bool(self.caps))
+        self.pause_btn.setVisible(busy)
+        self.stop_btn.setVisible(busy)
+        self.total.setVisible(busy)
+        self.remove_btn.setEnabled(bool(self.items) and self.item() is not self.active)
+
+    def start(self):
+        ready = [i for i in self.items if i.state in ("ready", "stopped", "failed")]
+        for it in ready:
+            try:
+                P.check(self.caps, it.plan)
+            except P.PlanError as e:
+                self.list.setCurrentRow(self.items.index(it))
+                self.info.setText(f"{it.plan.media.name}: {e}")
+                return
+        self.queue = ready
+        self.next()
+
+    def next(self):
+        self.runner = self.active = None
+        if not self.queue:
+            done = [i for i in self.items if i.state == "done"]
+            failed = [i for i in self.items if i.state == "failed"]
+            self.info.setText(" · ".join(x for x in (f"{len(done)} done" if done else "",
+                                                     f"{len(failed)} failed" if failed else "") if x))
+            self.pause_btn.setChecked(False)
+            self.show_item()
+            self.buttons()
+            QApplication.alert(self)
+            return
+        it = self.active = self.queue.pop(0)
+        it.result = None
+        it.set("working")
+        self.runner = Runner(self.caps, it.plan)
+
+        def work(emit):
+            self.runner.report = emit
+            return self.runner.run()
+
+        def step(p):
+            if self.active is not it:
+                return
+            for bar in (it.bar, self.total):
+                bar.setMaximum(0 if p.fraction < 0 else 1000)
+                bar.setValue(int(p.fraction * 1000))
+            bits = [p.step, f"{p.fraction:.0%}" if p.fraction >= 0 else "", f"{p.speed:.3g}× speed" if p.speed else "",
+                    f"{human_time(p.eta)} left" if p.eta >= 0 else "",
+                    f"about {human_size(p.size / p.fraction)}" if p.fraction > 0.05 and p.size else ""]
+            self.info.setText(" · ".join(b for b in bits if b))
+
+        def done(r):
+            it.result = r
+            it.set("done", detail=r.log)
+            it.status.setText(f"Done · {human_size(r.size)}" + (" · check the notes" if r.warnings else ""))
+            self.next()
+
+        def failed(e):
+            if isinstance(e, Cancelled):
+                it.set("stopped", "Stopped. Nothing was saved.")
+            else:
+                it.set("failed", str(e) or type(e).__name__, getattr(e, "log", "") or
+                       "".join(traceback.format_exception(e)))
+            self.next()
+        Worker(work, done, failed, step)
+        self.show_item()
+        self.buttons()
+
+    def pause(self, on):
+        if self.runner:
+            self.runner.pause(on)
+        self.pause_btn.setText("Continue" if on else "Pause")
+
+    def stop(self):
+        self.queue = []
+        if self.runner:
+            self.runner.cancel()
+
+    def closeEvent(self, e):
+        if self.runner:
+            ask = QMessageBox.question(self, "Still converting", "Stop converting and close? The unfinished file is deleted.")
+            if ask != QMessageBox.StandardButton.Yes:
+                e.ignore()
+                return
+            self.stop()
+            for w in threading.enumerate():
+                if w is not threading.current_thread() and w.daemon:
+                    w.join(3)
+        self.preview_dir.cleanup()
+        e.accept()
+
+
+class MachineDialog(QDialog):
+    def __init__(self, parent, caps):
+        super().__init__(parent)
+        self.rescan = False
+        self.setWindowTitle("This computer")
+        self.resize(820, 560)
+        box = QVBoxLayout(self)
+        tabs = QTabWidget()
+        box.addWidget(tabs, 1)
+        if caps:
+            d = caps.d
+            box.insertWidget(0, QLabel(f"<b>{caps.gpu_name() or 'No usable GPU'}</b> · {d['cpu']}<br>{d['version'].split(' Copyright')[0]}"))
+            tabs.addTab(self._video(caps), "Video")
+            tabs.addTab(self._encoders(caps), "Every encoder")
+        tabs.addTab(self._packages(caps), "Packages")
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        again = buttons.addButton("Test again", QDialogButtonBox.ButtonRole.ActionRole)
+        again.setEnabled(not parent.runner)
+        again.clicked.connect(lambda: (setattr(self, "rescan", True), self.accept()))
+        buttons.rejected.connect(self.reject)
+        box.addWidget(buttons)
+
+    @staticmethod
+    def _tree(heads):
+        t = QTreeWidget()
+        t.setHeaderLabels(heads)
+        t.setRootIsDecorated(False)
+        t.setAlternatingRowColors(True)
+        t.header().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        return t
+
+    def _video(self, caps):
+        tree = self._tree(["Codec", "GPU reads", "GPU writes", "CPU writes"])
+        d = caps.d
+
+        def bits(xs):
+            return " and ".join(f"{x}-bit" for x in sorted(set(xs))) if xs else "–"
+        codecs = [*dict.fromkeys([*MAIN_CODECS["video"], *C.DECODE_SAMPLES])]
+        for c in codecs:
+            dec = [int(k.split(":")[1]) for ks in d["decode"].values() for k in ks if k.split(":")[0] == c]
+            enc = caps.encoders(c)
+            hw = [x for n in enc if family(n) for x in caps.encoder(n).get("depths", [])]
+            sw = [encoder_label(n).removeprefix("CPU · ") for n in enc if not family(n)]
+            tree.addTopLevelItem(QTreeWidgetItem([codec_name(c), bits(dec), bits(hw), ", ".join(sw) or "–"]))
+        return tree
+
+    def _encoders(self, caps):
+        tree = self._tree(["Encoder", "Makes", "Runs on", "Result"])
+        for n, e in sorted(caps.d["encoders"].items(), key=lambda x: (x[1]["type"] != "video", not family(x[0]), x[0])):
+            where = encoder_label(n).split(" · ")
+            tree.addTopLevelItem(QTreeWidgetItem([n, codec_name(e["codec"]), where[-1] if family(n) else "CPU",
+                                                  "Works" if e["ok"] else f"No: {e.get('why', '')}"]))
+        return tree
+
+    def _packages(self, caps):
+        w = QWidget()
+        box = QVBoxLayout(w)
+        found = advise(caps)
+        if not [a for a in found if a.level != "optional"]:
+            box.addWidget(QLabel("<b>Nothing is missing.</b> Everything below is optional."))
+        for a in found:
+            text = QLabel(f"<b>{a.title}</b> ({a.level})<br>{a.why}")
+            text.setWordWrap(True)
+            box.addWidget(text)
+            if a.command:
+                row = QHBoxLayout()
+                line = QLineEdit(a.command, readOnly=True)
+                copy = QPushButton("Copy")
+                copy.clicked.connect(lambda _, c=a.command: QApplication.clipboard().setText(c))
+                row.addWidget(line, 1)
+                row.addWidget(copy)
+                box.addLayout(row)
+        box.addWidget(dim(QLabel("This app never installs anything by itself.")))
+        box.addStretch(1)
+        return w
+
+
+def print_scan() -> int:
+    caps = C.cached() or C.scan()
+    print(caps.d["version"], f"\nGPU: {caps.gpu_name() or 'none'}\n")
+    for kind, title in (("video", "Video"), ("audio", "Audio"), ("subtitle", "Subtitles")):
+        print(title)
+        for c in caps.codecs(kind):
+            print(f"  {codec_name(c):32} {', '.join(caps.encoders(c))}")
+    print("GPU decoding")
+    for fam, works in caps.d["decode"].items():
+        if works:
+            print(f"  {fam:8} {', '.join(sorted(works))}")
+    for a in advise(caps):
+        print(f"\n[{a.level}] {a.title}: {a.why}\n  {a.command}")
+    return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(prog="transcode-everything", description="Convert anything to anything.")
+    ap.add_argument("files", nargs="*")
+    ap.add_argument("--scan", action="store_true", help="print what this computer can do, then exit")
+    args = ap.parse_args()
+    if args.scan:
+        return print_scan()
+    app = QApplication(sys.argv[:1])
+    app.setApplicationName("Transcode Everything")
+    app.setDesktopFileName("transcode-everything")
+    app.setWindowIcon(QIcon.fromTheme("video-x-generic"))
+    wheel = NoWheel(app)
+    app.installEventFilter(wheel)
+    w = Window([os.path.abspath(f) for f in args.files])
+    w.show()
+    return app.exec()

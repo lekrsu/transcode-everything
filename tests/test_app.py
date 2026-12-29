@@ -1,0 +1,137 @@
+"""Drive the real window, off screen."""
+import os
+import time
+
+import pytest
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+from PySide6.QtWidgets import QApplication, QMessageBox  # noqa: E402
+
+from transcode_everything.app import MachineDialog, Window  # noqa: E402
+from transcode_everything.cards import TrackCard  # noqa: E402
+
+
+@pytest.fixture(scope="session")
+def qt():
+    return QApplication.instance() or QApplication([])
+
+
+def until(qt, ok, seconds=30):
+    end = time.time() + seconds
+    while not ok():
+        qt.processEvents()
+        time.sleep(0.01)
+        assert time.time() < end, "timed out"
+
+
+def shot(w, name):
+    if os.environ.get("SHOTS"):
+        w.grab().save(f"{os.environ['SHOTS']}/{name}.png")
+
+
+@pytest.fixture
+def win(qt, caps, clips, tmp_path):
+    w = Window([str(clips / "movie.mkv"), str(clips / "hdr.mkv"), str(clips / "song.flac")])
+    w.show()
+    until(qt, lambda: len(w.items) == 3)
+    for i in w.items:
+        i.plan.out_dir = str(tmp_path)
+    yield w
+    w.stop()
+    until(qt, lambda: not w.runner)
+    w.close()
+
+
+def cards(w):
+    return w.scroll.widget().findChildren(TrackCard)
+
+
+def pick(box, data):
+    i = box.findData(data)
+    assert i >= 0, (data, [box.itemData(x) for x in range(box.count())])
+    box.setCurrentIndex(i)
+
+
+def test_convert_all(qt, win, tmp_path):
+    shot(win, "1-loaded")
+    c = cards(win)[0]
+    pick(c.codec, "=hevc")
+    c.gear.setChecked(True)
+    win.adv_btn.setChecked(True)
+    qt.processEvents()
+    shot(win, "2-options")
+    assert "hevc" in win.command.toPlainText() and "/in0" not in win.command.toPlainText()
+    win.start_btn.click()
+    until(qt, lambda: not win.runner, 60)
+    assert [i.state for i in win.items] == ["done"] * 3, [i.detail for i in win.items]
+    assert sorted(os.listdir(tmp_path)) == ["hdr.mp4", "movie.mp4", "song.mp3"]
+    win.list.setCurrentRow(0)
+    qt.processEvents()
+    shot(win, "3-done")
+
+
+def test_format_change_goals_and_all(qt, win):
+    pick(win.format, "webm")
+    assert cards(win)[0].t.codec in ("av1", "vp9")
+    pick(win.format, "flv")  # tested on first use
+    until(qt, lambda: win.form.isEnabled())
+    for g in ("small", "edit", "archive", "compatible", "remux"):
+        win.goal(g)
+        qt.processEvents()
+    pick(win.format, "gif")
+    qt.processEvents()
+    win.goal("small")
+    shot(win, "4-small")
+    win.use_for_all()
+    assert [i.plan.container.id for i in win.items] == ["mkv"] * 3
+
+
+def test_every_codec_can_be_picked(qt, win):
+    pick(win.format, "mkv")
+    for n in range(len(cards(win))):
+        box = cards(win)[n].codec
+        for i in range(box.count()):
+            if box.itemData(i):
+                box.setCurrentIndex(i)
+    qt.processEvents()
+
+
+def test_mistakes_are_explained(qt, win):
+    win.t0.setText("abc")
+    win.times()
+    assert "not a time" in win.warn.text()
+    sub = next(c for c in cards(win) if c.t.type == "subtitle")
+    pick(sub.codec, "burn")
+    assert "Burned-in" in win.warn.text()
+    win.start_btn.click()
+    assert win.runner is None and "Burned-in" in win.info.text()
+
+
+def test_stop_leaves_nothing_behind(qt, win, tmp_path):
+    c = cards(win)[0]
+    pick(c.codec, "=av1")
+    c.t.encoder, c.t.speed = "libsvtav1", 4
+    win.start_btn.click()
+    until(qt, lambda: win.runner and win.runner.proc)
+    win.pause_btn.setChecked(True)
+    qt.processEvents()
+    win.stop()
+    until(qt, lambda: not win.runner)
+    assert win.items[0].state == "stopped" and os.listdir(tmp_path) == []
+
+
+def test_unreadable_file(qt, win, tmp_path, monkeypatch):
+    seen = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda *a: seen.append(a[-1]))
+    (tmp_path / "no.mp4").write_text("nope")
+    win.add([str(tmp_path / "no.mp4")])
+    until(qt, lambda: seen)
+    assert "no.mp4" in seen[0] and len(win.items) == 3
+
+
+def test_machine_dialog(qt, win, caps):
+    d = MachineDialog(win, caps)
+    d.show()
+    qt.processEvents()
+    shot(d, "5-machine")
+    d.findChildren(type(d.children()[0]))

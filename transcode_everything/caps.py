@@ -19,11 +19,13 @@ from pathlib import Path
 from .formats import CONTAINERS, COPY_ONLY, HW_ORDER, PREFERRED, Container, family
 
 CACHE = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "transcode-everything"
-SCHEMA = 7
+SCHEMA = 9
 # Tested the first time they are picked, which keeps the first start short.
 LAZY = {"m2ts", "mpg", "flv", "ogv", "wmv", "3gp", "mxf", "nut", "aiff", "caf", "mka"}
 SKIP = {"wrapped_avframe", "vnull", "anull", "comfortnoise", "a64multi", "a64multi5", "xface", "libx264rgb", "ttml",
-        "dvbsub", "dvdsub", "xsub", "ssa", "srt"}
+        "dvbsub", "dvdsub", "xsub", "ssa", "srt",
+        # GPU frames here are 4:2:0, which would throw away what these formats are for.
+        "prores_ks_vulkan", "ffv1_vulkan", "apv_vulkan"}
 VENDORS = {"0x1002": "AMD", "0x8086": "Intel", "0x10de": "NVIDIA"}
 HW_DECODE = ["vaapi", "cuda", "qsv", "vulkan"]
 SRT = "1\n00:00:00,000 --> 00:00:01,000\nhello\n"
@@ -390,7 +392,7 @@ def learn_container(caps: Caps, c: Container) -> None:
         for kind in ("video", "audio", "subtitle"):
             for codec in caps.codecs(kind):
                 soft = [n for n in caps.encoders(codec) if not family(n)]
-                if soft:
+                if soft and (not c.only or codec in c.only):
                     jobs[codec] = ex.submit(_test_mux, c, codec, soft[0], enc[soft[0]], tmp)
         found = [codec for codec, f in jobs.items() if f.result()]
     caps.d["mux"][c.id] = found

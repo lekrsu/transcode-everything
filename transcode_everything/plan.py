@@ -181,6 +181,7 @@ def apply_goal(caps: Caps, plan: Plan, goal: str) -> None:
         plan.container = caps.container(cid)
     for t in plan.tracks:
         t.auto, t.action = True, "copy"
+        t.channels, t.kbps = 0, 0  # nothing may linger from an earlier choice
     autofit(caps, plan)
     want = {"compatible": ("h264", "aac"), "small": ("av1", "opus"), "edit": ("prores", "pcm_s24le"),
             "archive": ("ffv1", "flac")}.get(goal)
