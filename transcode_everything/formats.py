@@ -12,7 +12,7 @@ CODEC_NAMES = {
     "vvc": "H.266 / VVC", "mpeg4": "MPEG-4 (Xvid/DivX)", "mpeg2video": "MPEG-2", "mpeg1video": "MPEG-1",
     "prores": "Apple ProRes", "dnxhd": "DNxHR", "cfhd": "GoPro CineForm", "ffv1": "FFV1 (lossless)",
     "utvideo": "Ut Video (lossless)", "huffyuv": "HuffYUV (lossless)", "ffvhuff": "FFVHuff (lossless)",
-    "magicyuv": "MagicYUV (lossless)", "theora": "Theora", "mjpeg": "Motion JPEG", "gif": "GIF",
+    "magicyuv": "MagicYUV (lossless)", "theora": "Theora", "mjpeg": "JPEG", "gif": "GIF",
     "webp": "WebP", "webp_anim": "WebP animated", "apng": "Animated PNG", "png": "PNG", "jpegxl": "JPEG XL", "jpegxl_anim": "JPEG XL animated",
     "tiff": "TIFF", "bmp": "BMP", "wmv1": "WMV 7", "wmv2": "WMV 8", "vc1": "VC-1", "wmv3": "WMV 9",
     "flv1": "Flash Video", "h263": "H.263", "rawvideo": "Uncompressed video", "dvvideo": "DV",

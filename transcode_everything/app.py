@@ -24,7 +24,7 @@ from .clips import ClipStrip
 from .desktop import Awake, notify
 from .flow import Chip, Flow
 from .formats import CONTAINERS, CORE_FORMATS, MAIN_CODECS, NORMAL_FORMATS, codec_name, encoder_label, family
-from .join import Clip, JoinError, join
+from .join import Clip, JoinError, join, lead
 from .packages import advise
 from .picker import Choice, Picker
 from .probe import detect_crop, exact_time, human_size, human_time, media_files, parse_time, probe
@@ -282,6 +282,7 @@ class Window(QMainWindow):
                          "To play files one after another, use Join at the top.")
         extra.clicked.connect(self.add_tracks)
         tools.addWidget(extra)
+        self.goal_btn, self.extra_btn = goal, extra
         self.tools = goal, self.all_btn, extra
 
         self.strip = ClipStrip()
@@ -293,7 +294,9 @@ class Window(QMainWindow):
         self.scroll.setFrameShape(QScrollArea.Shape.NoFrame)
         inner.addWidget(self.scroll, 1)
 
-        tb = QVBoxLayout()
+        self.trim = QWidget()
+        tb = QVBoxLayout(self.trim)
+        tb.setContentsMargins(0, 0, 0, 0)
         cut = QHBoxLayout()
         self.t0, self.t1 = QLineEdit(), QLineEdit()
         self.t0.setPlaceholderText("Start")
@@ -323,7 +326,7 @@ class Window(QMainWindow):
         low.addWidget(self.kept)
         low.addWidget(self.whole)
         tb.addLayout(low)
-        inner.addLayout(tb)
+        inner.addWidget(self.trim)
 
         out = QHBoxLayout()
         self.dir_btn = QPushButton(QIcon.fromTheme("folder"), "")
@@ -440,13 +443,7 @@ class Window(QMainWindow):
         def loaded(r):
             first = len(self.items)
             for media in r[0]:
-                kinds = {s.type for s in media.streams}
-                still = "video" in kinds and not media.duration and "audio" not in kinds
-                cid = ("png" if still else "mkv" if "video" in kinds else "mp3" if "audio" in kinds else "srt")
-                if "video" in kinds and not still:
-                    # The other common box, so the first suggestion already does something useful.
-                    cid = "mp4" if not media.path.lower().endswith((".mp4", ".m4v")) else "mkv"
-                self.place(Item(P.new_plan(self.caps, media, self.caps.container(cid))), len(self.items))
+                self.place(self.fresh(media), len(self.items))
             if r[0]:
                 self.pages.setCurrentIndex(2)
                 self.list.setCurrentRow(first)  # selects only this one
@@ -454,6 +451,17 @@ class Window(QMainWindow):
             if r[1]:
                 QMessageBox.warning(self, "Some files were not added", "\n".join(r[1][:12]))
         Worker(load, loaded)
+
+    def fresh(self, media):
+        """A new entry. The first suggestion is another common format, so it already does something useful."""
+        kinds = {s.type for s in media.streams}
+        if media.still:
+            cid = "jpg" if media.format == "PNG" else "png"
+        elif "video" in kinds:
+            cid = "mkv" if media.path.lower().endswith((".mp4", ".m4v")) else "mp4"
+        else:
+            cid = "mp3" if "audio" in kinds else "srt"
+        return Item(P.new_plan(self.caps, media, self.caps.container(cid)))
 
     def place(self, it, at):
         self.items.insert(at, it)
@@ -485,7 +493,8 @@ class Window(QMainWindow):
         except JoinError as e:
             QMessageBox.information(self, "These cannot be joined", str(e))
             return
-        ext = os.path.splitext(media.path)[1].lower().lstrip(".")
+        first = lead(clips)
+        ext = "mp4" if first.still else os.path.splitext(first.path)[1].lower().lstrip(".")
         cid = {"m4v": "mp4", "mts": "ts", "m2ts": "ts"}.get(ext, ext)
         if not self.caps.d["mux"].get(cid):
             cid = "mkv" if any(s.type == "video" for s in media.streams) else "m4a"
@@ -532,7 +541,8 @@ class Window(QMainWindow):
         clips = it.plan.media.clips if clips is None else clips
         at = self.take(it)
         for i, c in enumerate(clips):
-            self.place(Item(c.plan or P.new_plan(self.caps, c.media, it.plan.container)), at + i)
+            self.place(self.fresh(c.media) if c.media.still and not c.plan else
+                       Item(c.plan or P.new_plan(self.caps, c.media, it.plan.container)), at + i)
         self.list.setCurrentRow(at)
         self.show_item()
         self.buttons()
@@ -571,6 +581,8 @@ class Window(QMainWindow):
         self.format.set_choices(groups, p.container.id)
         self.show_formats(p)
         self.all_btn.setVisible(len(self.items) > 1)
+        for w in (self.trim, self.goal_btn, self.extra_btn):  # nothing in these for a picture
+            w.setVisible(not p.media.still)
         self.strip.setVisible(bool(p.media.clips))
         if p.media.clips:
             self.strip.show_media(p.media)
@@ -608,11 +620,14 @@ class Window(QMainWindow):
         """Show the common formats this file has something for, and light the chosen one."""
         have = {t.type for t in p.tracks}
         kinds = have | ({"image"} if "video" in have else set())
+        if p.media.still and not self.adv_btn.isChecked():
+            kinds = {"image", p.container.kind}
         works = {c.id for c in self.caps.containers()}
         self.format.lit = set()
         for head, kind, chips in self.format_chips:
             shown = {i for i in chips if i in works and kind in kinds and (
-                self.adv_btn.isChecked() or i in CORE_FORMATS or kind == p.container.kind != "video" or i == p.container.id)}
+                self.adv_btn.isChecked() or i in CORE_FORMATS or kind == p.container.kind != "video"
+                or p.media.still and kind == "image" or i == p.container.id)}
             head.setVisible(bool(shown))
             for i, b in chips.items():
                 b.setVisible(i in shown)

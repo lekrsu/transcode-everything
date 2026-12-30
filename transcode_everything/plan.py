@@ -246,7 +246,7 @@ def autofit(caps: Caps, plan: Plan) -> None:
         set_codec(caps, t, want)
         t.note = f"{c.label} cannot hold {codec_name(s.codec)}, so this is converted" if s.codec != MIXED else "The clips differ, so they are converted"
         if c.kind == "image":
-            t.note = "One picture, taken at the start time"
+            t.note = "" if plan.media.still else "One picture, taken at the start time"
         taken.add(kind)
 
 
@@ -693,7 +693,8 @@ def build(caps: Caps, plan: Plan, workdir: str, output: str = "", force_cpu_deco
             parts[id(m)] = segments(m, plan.begin, plan.begin + plan.duration)
             for clip, at, long, _ in parts[id(m)]:
                 k = next(k for k, x in enumerate(m.clips) if x is clip)
-                head += ["-ss", seconds(at), "-t", seconds(long), "-i", os.path.join(workdir, f"clip{i}_{k}_")]
+                # A picture is one frame, which the filters repeat.
+                head += [*([] if clip.media.still else ["-ss", seconds(at), "-t", seconds(long)]), "-i", os.path.join(workdir, f"clip{i}_{k}_")]
                 count += 1
             continue
         count += 1

@@ -7,7 +7,7 @@ import time
 import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-from PySide6.QtCore import QPoint, Qt  # noqa: E402
+from PySide6.QtCore import QEvent, QPoint, Qt  # noqa: E402
 from PySide6.QtTest import QTest  # noqa: E402
 from PySide6.QtWidgets import QApplication, QMessageBox, QTreeWidget  # noqa: E402
 
@@ -264,6 +264,59 @@ def test_timeline(qt, win, clips, tmp_path):
     assert line.strips[win.item().plan.media.path][-1].hasAlphaChannel() and line.width() > 500
     qt.processEvents()
     shot(win, "11-wave")
+
+
+def test_hover_shows_the_picture(qt, win):
+    p, line = win.item().plan, win.timeline
+    qt.processEvents()
+    y = line.height() // 2
+    QTest.mouseMove(line, QPoint(int(line._x(2)), y))
+    until(qt, lambda: line.popup.isVisible())
+    assert abs(line.hover - 2) < 0.05 and p.start is None and p.end is None  # only looking
+    shot(win, "16-hover")
+    shot(line.popup, "17-hover-popup")
+    QTest.mouseMove(line, QPoint(line.width() - 1, y))  # the very end still has a picture
+    until(qt, lambda: line.showing is None and not line.wait.isActive() and line.asked[2] > 3.9)
+    assert line.popup.isVisible()
+    qt.sendEvent(line, QEvent(QEvent.Type.Leave))
+    assert line.hover is None and not line.popup.isVisible()
+    QTest.mouseMove(line, QPoint(int(line._x(1)), y))
+    until(qt, lambda: line.popup.isVisible())
+    drag(line, line._x(0) - 3, line._x(1) - 3)
+    assert line.hover is None and abs(p.start - 1) < 0.05
+    QTest.mouseMove(line, QPoint(int(line._x(3)), y))
+    win.form.setEnabled(False)  # a conversion starts
+    assert line.hover is None and not line.popup.isVisible()
+
+
+def test_pictures_in_the_window(qt, win, tmp_path):
+    ff("-f", "lavfi", "-i", "testsrc2=s=1000x700", "-frames:v", 1, tmp_path / "a.jpg")
+    ff("-i", tmp_path / "a.jpg", tmp_path / "b.png")
+    win.add([str(tmp_path / "a.jpg"), str(tmp_path / "b.png")])
+    until(qt, lambda: len(win.items) == 5)
+    assert [i.plan.container.id for i in win.items[3:]] == ["png", "jpg"]
+    shown = [i for _, _, chips in win.format_chips for i, b in chips.items() if not b.isHidden()]
+    assert {"png", "jpg", "webp"} <= set(shown) <= {"png", "jpg", "webp", "avif"} and win.trim.isHidden()
+    qt.processEvents()
+    shot(win, "18-picture")
+    win.list.clearSelection()
+    for i in (win.items[0], win.items[3], win.items[4]):
+        i.row.setSelected(True)
+    win.join_btn.click()
+    media, strip = win.item().plan.media, win.strip
+    assert len(media.clips) == 3 and not strip.time.isVisible() and abs(media.duration - 14) < 0.1
+    strip.list.setCurrentRow(1)
+    assert strip.time.isVisible() and strip.time.value() == 5
+    strip.time.setValue(2.5)
+    until(qt, lambda: abs(win.item().plan.media.duration - 11.5) < 0.1)
+    assert strip.list.currentRow() == 1 and strip.time.value() == 2.5
+    strip.same.click()
+    assert abs(win.item().plan.media.duration - 9) < 0.1
+    until(qt, lambda: len(strip.icons) == 3 and len(win.timeline.strips.get(win.item().plan.media.key, {})) == 12)
+    qt.processEvents()
+    shot(win, "19-picture-join")
+    strip.separate.emit()
+    assert len(win.items) == 5 and win.items[1].plan.container.id == "png"
 
 
 def test_stop_leaves_nothing_behind(qt, win, tmp_path, notes):

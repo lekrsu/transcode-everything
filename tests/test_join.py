@@ -134,8 +134,47 @@ def test_sound_only(caps, clips, tmp_path):
     assert abs(out.duration - 6) < 0.2
     with pytest.raises(JoinError, match="cannot follow"):
         join([Clip(song), Clip(probe(str(clips / "movie.mkv")))])
-    with pytest.raises(JoinError, match="picture"):
-        join([Clip(probe(str(clips / "c.jpg")))] * 2)
+    with pytest.raises(JoinError, match="cannot follow"):
+        join([Clip(song), Clip(probe(str(clips / "c.jpg")))])
+
+
+def still(path, color, size):
+    ff("-f", "lavfi", "-i", f"color={color}:s={size}", "-frames:v", 1, path)
+    return probe(str(path))
+
+
+def test_pictures_are_recognised(tmp_path):
+    for ext in ("png", "jpg", "webp", "avif", "bmp", "tiff"):
+        m = still(tmp_path / f"x.{ext}", "red", "200x100")
+        assert m.still and not m.duration and not m.bitrate, ext
+    assert not clip(tmp_path / "v.mp4", d=0.04).still
+
+
+def test_pictures_between_videos(caps, tmp_path):
+    a, b = still(tmp_path / "a.png", "red", "1001x701"), still(tmp_path / "b.jpg", "blue", "400x900")
+    v = clip(tmp_path / "v.mp4", "lime")
+    for enc in caps.encoders("h264"):
+        p = plan(caps, [Clip(a, end=3), v, Clip(b, end=1.5)], "mp4", tmp_path)
+        P.set_codec(caps, p.tracks[0], "h264", enc)
+        out = go(caps, p)
+        s = of(out, "video")[0]
+        assert (s.width, s.height, s.fps) == (320, 180, 25) and abs(out.duration - 6.5) < 0.1  # the video decides
+        assert [rgb(out.path, t) for t in (0.5, 2.8, 4, 6)] == ["r", "r", "g", "b"], enc
+        assert [loud(out.path, t) for t in (1, 4, 5.5)] == [False, True, False]
+    p.start, p.end = 1, 6  # starts inside a picture
+    out = go(caps, p)
+    assert abs(out.duration - 5) < 0.1 and [rgb(out.path, t) for t in (0.5, 3, 4.6)] == ["r", "g", "b"]
+    assert not picture(p.media, p.media.streams[0], 2.5, 50).isNull()
+
+
+def test_only_pictures(caps, tmp_path):
+    a, b = still(tmp_path / "a.png", "red", "6000x4000"), still(tmp_path / "b.png", "blue", "400x900")
+    p = plan(caps, [a, Clip(b, end=2)], "mp4", tmp_path)
+    assert "sound" not in str(p.media.why) and p.duration == 7
+    out = go(caps, p)
+    s = of(out, "video")[0]
+    assert (s.width, s.height) == (3240, 2160) and abs(out.duration - 7) < 0.1
+    assert [rgb(out.path, t, "8:8:1600:1000") for t in (1, 6)] == ["r", "b"]
 
 
 def test_differences_are_named(tmp_path):

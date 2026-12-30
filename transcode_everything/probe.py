@@ -79,6 +79,7 @@ class Media:
     charset: str = ""  # text encoding of a subtitle file that is not Unicode
     clips: list = field(default_factory=list)  # for joined files, see join.py; path is then the first one's
     why: list = field(default_factory=list)  # why the clips have to be converted
+    still: bool = False  # a picture
 
     @property
     def name(self) -> str:
@@ -94,11 +95,13 @@ class Media:
 
     def at(self, stream: Stream, t: float) -> tuple:
         """The real file, track and time behind a moment, which only differ for joined files."""
+        if self.still:
+            return self, stream, 0
         for i, c in enumerate(self.clips):
             if t < c.length or i == len(self.clips) - 1:
                 own = [s for s in c.media.streams if s.type == stream.type]
                 same = own[0] if self.mixed else next(s for s in c.media.streams if s.index == stream.index)
-                return c.media, same, min(c.start + t, c.stop)
+                return c.media.at(same, min(c.start + t, c.stop))
             t -= c.length
         return self, stream, t
 
@@ -272,6 +275,16 @@ def probe(path: str) -> Media:
     names = {"matroska,webm": "MKV / WebM", "mov,mp4,m4a,3gp,3g2,mj2": "MP4 / MOV", "mpegts": "MPEG-TS"}
     duration = float(fmt.get("duration") or 0)
     video = [s for s in streams if s.type == "video"]
+    # FFmpeg calls some pictures a video of one frame, with a length and a frame rate.
+    kind = fmt["format_name"]
+    still = bool(video) and len(video) == len(streams) and (
+        kind == "image2" or kind.endswith("_pipe") or not duration
+        and fmt.get("tags", {}).get("major_brand") in ("avif", "heic", "heix", "mif1"))
+    if still:
+        duration = 0.0
+        for s in video:
+            s.fps, s.bitrate = 0, 0
+        names[kind] = {"mjpeg": "JPEG", "av1": "AVIF", "hevc": "HEIC"}.get(video[0].codec, codec_name(video[0].codec))
     # MKV rarely stores bitrates; with one video track the rest of the file is the video.
     if len(video) == 1 and not video[0].bitrate and duration:
         rest = sum(s.bitrate for s in streams)
@@ -280,8 +293,8 @@ def probe(path: str) -> Media:
     if all(s.type == "subtitle" and not s.bitmap for s in streams) and size < 50_000_000:
         with open(path, "rb") as f:
             charset = guess_charset(f.read())
-    return Media(path, names.get(fmt["format_name"], fmt["format_name"].split(",")[0].upper()), duration, size,
-                 _int(fmt.get("bit_rate")), streams, len(data.get("chapters", [])), float(fmt.get("start_time") or 0), charset)
+    return Media(path, names.get(kind, kind.split(",")[0].upper()), duration, size, 0 if still else _int(fmt.get("bit_rate")),
+                 streams, len(data.get("chapters", [])), float(fmt.get("start_time") or 0), charset, still=still)
 
 
 def keyframe_before(media: Media, stream: Stream, at: float) -> float | None:

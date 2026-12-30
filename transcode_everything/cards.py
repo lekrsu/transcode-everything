@@ -63,7 +63,7 @@ class TrackCard(QFrame):
         self.setFrameShape(QFrame.Shape.StyledPanel)
         s = track.stream
         box = QVBoxLayout(self)
-        kind = QLabel(f"<b>{KIND.get(s.type, s.type)}</b>")
+        kind = QLabel(f"<b>{'Picture' if track.media.still else KIND.get(s.type, s.type)}</b>")
         kind.setMinimumWidth(64)
 
         about = [x for x in (s.lang, s.title, "default" if s.default else "", "forced" if s.forced else "",
@@ -90,6 +90,7 @@ class TrackCard(QFrame):
         self._chips(flow)
         flow.addWidget(self.codec)
         box.addWidget(choices)
+        choices.setVisible(not (plan.media.still and plan.container.kind == "image"))  # the format says it all
 
         self.note = QLabel(track.note)
         self.note.setWordWrap(True)
@@ -356,14 +357,15 @@ class TrackCard(QFrame):
         if t.action == "burn":
             return
         if t.action == "encode" and t.type == "video":
-            short = min(s.width, s.height)
+            short, picture = min(s.width, s.height), self.plan.container.kind == "image"
             choose("Size", "resolution", [("", f"Source ({s.width}×{s.height})")] + [
                 (str(h), f"{h}p" if h < short else f"{h}p (already smaller)")
                 for h in (4320, 2160, 1440, 1080, 720, 576, 480, 360) if h < short or str(h) == t.resolution],
                 "These never enlarge the picture. To enlarge it, type an exact size such as 1920x1080", editable=True)
-            choose("FPS", "fps", [("", f"Source ({s.fps:.5g})")] + [
-                (f, l) for f, l in (("24000/1001", "23.976"), ("24", "24"), ("25", "25"), ("30000/1001", "29.97"),
-                                    ("30", "30"), ("50", "50"), ("60", "60"))], editable=True)
+            if not picture:
+                choose("FPS", "fps", [("", f"Source ({s.fps:.5g})")] + [
+                    (f, l) for f, l in (("24000/1001", "23.976"), ("24", "24"), ("25", "25"), ("30000/1001", "29.97"),
+                                        ("30", "30"), ("50", "50"), ("60", "60"))], editable=True)
             enc = self.caps.encoder(t.encoder)
             depths = enc.get("depths")
             fmts = ([f for d, f in ((8, "nv12"), (10, "p010le")) if d in depths] if depths else enc.get("pix_fmts", []))
@@ -381,6 +383,8 @@ class TrackCard(QFrame):
             find = QPushButton("Find black bars")
             find.clicked.connect(lambda: (find.setEnabled(False), find.setText("Looking…"), self.want_crop.emit(self)))
             add("Crop", crop, find)
+            if self.plan.media.still:
+                return self._own_options(line)
             de = QCheckBox("Deinterlace")
             de.setChecked(t.deinterlace)
             de.toggled.connect(lambda v: self._set(deinterlace=v))
@@ -406,13 +410,16 @@ class TrackCard(QFrame):
         self.default_box = d
         add("", d)
         if t.action == "encode":
-            extra = line("FFmpeg options", "extra", 200, "For this track only, such as -tune film")
-            self.extra_box = extra.parentWidget()  # with its label
-            self.extra_box.setVisible(self.advanced or bool(t.extra))
+            self._own_options(line)
         twin = QPushButton("Remove this copy" if t.duplicate else "Use twice")
         twin.setToolTip("For example to keep the original sound and add a stereo AAC version")
         twin.clicked.connect(lambda: self.want_twin.emit(self))
         add("", twin)
+
+    def _own_options(self, line):
+        extra = line("FFmpeg options", "extra", 200, "For this track only, such as -tune film")
+        self.extra_box = extra.parentWidget()  # with its label
+        self.extra_box.setVisible(self.advanced or bool(self.t.extra))
 
     def _default(self, on):
         P.set_default(self.plan, self.t, on)

@@ -9,8 +9,9 @@ from dataclasses import dataclass, field, replace
 from fractions import Fraction
 
 from .formats import codec_name
-from .probe import Media, Stream, human_time
+from .probe import Media, Stream, exact_time, human_time
 
+STILL = 5.0  # seconds a picture is shown unless told otherwise
 MIXED = "mixed"  # the "codec" of a joined track that has to be converted
 
 
@@ -27,6 +28,8 @@ class Clip:
 
     @property
     def stop(self) -> float:
+        if self.media.still:
+            return self.end or STILL
         return min(self.end or self.media.duration, self.media.duration)
 
     @property
@@ -35,7 +38,7 @@ class Clip:
 
     @property
     def trimmed(self) -> bool:
-        return self.start > 0 or self.stop < self.media.duration
+        return not self.media.still and (self.start > 0 or self.stop < self.media.duration)
 
 
 def of(media: Media, kind: str) -> list:
@@ -88,34 +91,46 @@ def join(clips: list) -> Media:
             raise JoinError(f"{m.name} is already joined.")
         if not of(m, "video") and not of(m, "audio"):
             raise JoinError(f"{m.name} has no video or sound to join.")
+        if m.still and len(m.streams) > 1:
+            raise JoinError(f"{m.name} holds several pictures, so it cannot be joined.")
         if c.length < 0.05:
-            raise JoinError(f"{m.name} is a picture or has no known length, so it cannot be joined.")
+            raise JoinError(f"{m.name} has no known length, so it cannot be joined.")
         if bool(of(m, "video")) != video:
             raise JoinError("Video and sound files cannot follow each other. Join only videos, or only sound.")
-    first, why = clips[0].media, []
-    for i, c in enumerate(clips):
-        text = "is trimmed" if c.trimmed else difference(first, c.media) if i else ""
+    first, why = lead(clips), []
+    for c in clips:
+        text = ("is a picture" if c.media.still else "is trimmed" if c.trimmed
+                else difference(first, c.media) if c.media is not first else "")
         if text:
             why.append(f"{c.media.name} {text}")
     total = sum(c.length for c in clips)
-    size = round(sum(c.media.size * c.length / c.media.duration for c in clips))
+    size = round(sum(c.media.size * (1 if c.media.still else c.length / c.media.duration) for c in clips))
     if why:
         streams = _mixed(clips)
     else:
         streams = [replace(s) for s in first.streams if s.type in ("video", "audio", "subtitle")]
-    return Media(first.path, f"{len(clips)} clips joined", total, size, round(size * 8 / total), streams,
+    return Media(clips[0].media.path, f"{len(clips)} clips joined", total, size, round(size * 8 / total), streams,
                  clips=list(clips), why=why)
 
 
+def lead(clips: list) -> Media:
+    """The file the others are made to match: the first one that is no picture."""
+    return next((c.media for c in clips if not c.media.still), clips[0].media)
+
+
 def _mixed(clips: list) -> list:
-    streams, first = [], clips[0].media
+    streams, first = [], lead(clips)
     pictures = [of(c.media, "video")[0] for c in clips if of(c.media, "video")]
     if pictures:
-        a = pictures[0]
+        a = of(first, "video")[0]
         w, h = shape(a)
+        if first.still:  # only pictures: photos are larger than video encoders and players take
+            k = min(1, 3840 / max(w, h), 2160 / min(w, h))
+            w, h = (max(2, int(x * k) // 2 * 2) for x in (w, h))
         hdr = a.hdr if len({s.hdr for s in pictures}) == 1 else ""
-        deep = any(s.depth > 8 for s in pictures)
-        same = {s.pix_fmt for s in pictures} == {a.pix_fmt} and a.pix_fmt.startswith("yuv4")
+        moving = [of(c.media, "video")[0] for c in clips if not c.media.still] or [a]
+        deep = any(s.depth > 8 for s in moving)
+        same = {s.pix_fmt for s in moving} == {a.pix_fmt} and a.pix_fmt.startswith("yuv4")
         fmt = a.pix_fmt if same else "yuv420p10le" if deep else "yuv420p"
         streams.append(Stream(0, "video", MIXED, {"source_codec": a.codec}, 0, lang=a.lang, default=True, width=w, height=h,
                               fps=a.fps or 25, pix_fmt=fmt, depth=10 if deep else 8, hdr=hdr))
@@ -197,8 +212,11 @@ def describe(media: Media) -> str:
     if not media.why:
         return "These match, so they can be joined without quality loss."
     more = f", and {len(media.why) - 2} more" if len(media.why) > 2 else ""
-    return f"Everything will be converted to match the first clip: {'; '.join(media.why[:2])}{more}."
+    what = "clip" if lead(media.clips) is media.clips[0].media else "video"
+    return f"Everything will be converted to match the first {what}: {'; '.join(media.why[:2])}{more}."
 
 
 def label(clip: Clip) -> str:
+    if clip.media.still:
+        return exact_time(clip.length)
     return f"{human_time(clip.length)}{' (trimmed)' if clip.trimmed else ''}"

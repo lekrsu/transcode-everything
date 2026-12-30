@@ -3,6 +3,8 @@
 A Linux desktop app for converting video, audio, pictures and subtitles with FFmpeg. You pick what happens to each
 track in a file: copy it, convert it, or leave it out.
 
+![The main window: a video and a picture joined, with a preview above the timeline](docs/screenshot.webp)
+
 ## Install
 
 You need FFmpeg, Python 3.11+ and PySide6. On Arch:
@@ -37,7 +39,7 @@ will start.
 
 To join files, add them, select the ones you want and press "Join". Drag the clips to change their order. Files that match
 are joined without quality loss; otherwise everything is converted to match the first clip. A file you trimmed before
-joining stays trimmed.
+joining stays trimmed. Pictures can be joined too: select one in the row of clips to set how long it is shown.
 
 To convert without the window, say what you want with `--to` or `--preset`:
 

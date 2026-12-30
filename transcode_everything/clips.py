@@ -5,10 +5,10 @@ import threading
 
 from PySide6.QtCore import QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QIcon, QImage, QKeySequence, QPixmap, QShortcut
-from PySide6.QtWidgets import (QAbstractItemView, QGroupBox, QHBoxLayout, QLabel, QListView, QListWidget, QListWidgetItem,
+from PySide6.QtWidgets import (QAbstractItemView, QDoubleSpinBox, QGroupBox, QHBoxLayout, QLabel, QListView, QListWidget, QListWidgetItem,
                                QPushButton, QStyledItemDelegate, QStyleOptionViewItem, QVBoxLayout)
 
-from .join import describe, label
+from .join import STILL, describe, label
 from .timeline import picture
 
 SIZE = QSize(128, 72)
@@ -69,6 +69,16 @@ class ClipStrip(QGroupBox):
         apart.clicked.connect(self.separate)
         for w in (self.left, self.right, self.drop):
             row.addWidget(w)
+        self.time = QDoubleSpinBox(minimum=0.1, maximum=3600, decimals=1, singleStep=0.5, prefix="Show for ", suffix=" s")
+        self.time.setToolTip("How long this picture is shown")
+        self.time.setKeyboardTracking(False)
+        self.same = QPushButton("Same for all pictures")
+        self.same.clicked.connect(lambda: self._set_time(self._stills()))
+        self.settled = QTimer(self, singleShot=True, interval=250)  # not once for every step of a held button
+        self.settled.timeout.connect(lambda: self._set_time([self.current()]))
+        self.time.valueChanged.connect(lambda _: self.settled.start())
+        row.addWidget(self.time)
+        row.addWidget(self.same)
         row.addStretch(1)
         row.addWidget(more)
         row.addWidget(apart)
@@ -77,6 +87,7 @@ class ClipStrip(QGroupBox):
         self._image.connect(self._got)
 
     def show_media(self, media):
+        self.settled.stop()
         keep = self.current()
         self.clips = list(media.clips)
         self.about.setText(describe(media))
@@ -130,6 +141,24 @@ class ClipStrip(QGroupBox):
         self.left.setEnabled(i > 0)
         self.right.setEnabled(0 <= i < len(self.clips) - 1)
         self.drop.setEnabled(i >= 0)
+        c = self.current()
+        still = bool(c and c.media.still)
+        self.settled.stop()
+        self.time.setVisible(still)
+        self.same.setVisible(still and len(self._stills()) > 1)
+        if still:
+            self.time.blockSignals(True)
+            self.time.setValue(c.end or STILL)
+            self.time.blockSignals(False)
+
+    def _stills(self) -> list:
+        return [c for c in self.clips if c.media.still]
+
+    def _set_time(self, clips):
+        self.settled.stop()
+        for c in clips:
+            c.end = self.time.value()
+        self.changed.emit(self.clips)
 
     def _read(self):
         order = [self.list.item(i).data(Qt.ItemDataRole.UserRole) for i in range(self.list.count())]

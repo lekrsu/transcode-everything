@@ -5,11 +5,11 @@ import subprocess
 import threading
 from concurrent.futures import ThreadPoolExecutor
 
-from PySide6.QtCore import QPoint, QRectF, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QPoint, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QImage, QPainter, QPalette, QPen, QPixmap
 from PySide6.QtWidgets import QLabel, QSizePolicy, QWidget
 
-from .probe import Media
+from .probe import Media, exact_time
 
 PICTURES, HEIGHT, GRIP = 12, 54, 9
 
@@ -28,7 +28,8 @@ def grab(args: list, timeout=60) -> QImage:
 def picture(media: Media, stream, at: float, height: int, quick=False) -> QImage:
     media, stream, at = media.at(stream, at)
     near = ["-skip_frame", "nokey", "-noaccurate_seek"] if quick else []
-    return grab([*near, "-ss", f"{at:.3f}", "-i", "file:" + media.path, "-map", f"0:{stream.index}", "-vf",
+    seek = [] if media.still else [*near, "-ss", f"{at:.3f}"]
+    return grab([*seek, "-i", "file:" + media.path, "-map", f"0:{stream.index}", "-vf",
                  f"scale=-2:{height}"])
 
 
@@ -58,6 +59,7 @@ class Timeline(QWidget):
         self.start = self.end = None
         self.begin = 0.0  # where the result really starts, when that is not the chosen start
         self.active, self.dragging = "start", False
+        self.hover = None  # the time under a pointer that is only looking
         self.strips: dict = {}  # path: {position: picture}
         self.asked = self.showing = None
         self.setFixedHeight(HEIGHT + 2 * 3)
@@ -83,6 +85,7 @@ class Timeline(QWidget):
         return self.media.duration if self.media else 0
 
     def set_media(self, media: Media):
+        self._stop_hover()
         self.popup.hide()
         self.media = media
         self.stream = next((s for s in media.streams if s.type == "video"), None)
@@ -165,6 +168,10 @@ class Timeline(QWidget):
             p.fillRect(QRectF(real, area.top(), a - real, HEIGHT), extra)
             p.setPen(QPen(accent, 1, Qt.PenStyle.DashLine))
             p.drawLine(int(real), 3, int(real), 2 + HEIGHT)
+        if self.hover is not None:
+            x = self._x(self.hover)
+            p.fillRect(QRectF(x - 1.5, area.top(), 3, HEIGHT), QColor(0, 0, 0, 150))  # visible on any picture
+            p.fillRect(QRectF(x - 0.5, area.top(), 1, HEIGHT), Qt.GlobalColor.white)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         p.setPen(QPen(accent, 2))
         p.drawLine(int(a), 3, int(b), 3)
@@ -188,8 +195,33 @@ class Timeline(QWidget):
         else:
             t = round(max(a + gap, t), 3)
             self.end = None if t >= self.length - 0.0005 else t
+        self.hover = None
         self.update()
-        self.wait.start()
+        self._look_soon()
+
+    def _near_end(self, x: float) -> bool:
+        return bool(self.length) and any(abs(x - self._x(t)) <= GRIP for t in self._ends())
+
+    def _stop_hover(self):
+        if self.hover is not None:
+            self.hover = None
+            self.wait.stop()
+            self.popup.hide()
+            self.update()
+
+    def event(self, e):
+        # The help would cover the preview, so it only shows on the ends, where it matters.
+        if e.type() == QEvent.Type.ToolTip and self.stream and not self._near_end(e.pos().x()):
+            return True
+        return super().event(e)
+
+    def leaveEvent(self, _):
+        self._stop_hover()
+
+    def changeEvent(self, e):
+        if e.type() == QEvent.Type.EnabledChange:
+            self._stop_hover()
+        super().changeEvent(e)
 
     def mousePressEvent(self, e):
         if e.button() != Qt.MouseButton.LeftButton or not self.length:
@@ -198,7 +230,7 @@ class Timeline(QWidget):
         a, b = (self._x(t) for t in self._ends())
         # Between the ends the nearest one comes to the pointer; when they touch, the side decides.
         self.active = "start" if x < a or (x <= b and x - a < b - x) else "end"
-        self.dragging = True
+        self.dragging, self.hover = True, None
         self.hold = x - (a if self.active == "start" else b)
         if abs(self.hold) > GRIP:
             self.hold = 0
@@ -210,8 +242,12 @@ class Timeline(QWidget):
         if self.dragging:
             self._move(self._t(x - self.hold))
         else:
-            near = self.length and any(abs(x - self._x(t)) <= GRIP for t in self._ends())
-            self.setCursor(Qt.CursorShape.SizeHorCursor if near else Qt.CursorShape.PointingHandCursor)
+            self.setCursor(Qt.CursorShape.SizeHorCursor if self._near_end(x) else Qt.CursorShape.PointingHandCursor)
+            if self.stream and self.length:
+                self.hover = self._t(x)
+                self.hide_popup.stop()  # still running after a drag
+                self.update()
+                self._look_soon()
 
     def mouseReleaseEvent(self, e):
         if self.dragging and e.button() == Qt.MouseButton.LeftButton:
@@ -232,14 +268,22 @@ class Timeline(QWidget):
     def hideEvent(self, _):
         self.popup.hide()
 
-    # ---- the picture above the handle ------------------------------------------
+    # ---- the picture above the handle or the pointer ------------------------------------------
+    def _look_soon(self):
+        if not self.wait.isActive():  # so it keeps up while the pointer moves
+            self.wait.start()
+
     def _look(self):
-        """Fetch the picture at the active end. One at a time; the newest wish wins."""
+        """Fetch the picture at the pointer or the active end. One at a time; the newest wish wins."""
         if not self.stream:
             return
-        t = self._ends()[self.active == "end"]
-        if self.active == "end":  # the last picture that is kept
-            t = max(0, t - 1 / (self.stream.fps or 25))
+        frame = 1 / (self.stream.fps or 25)
+        if self.hover is not None:
+            t = max(0, min(self.hover, self.length - frame))
+        else:
+            t = self._ends()[self.active == "end"]
+            if self.active == "end":  # the last picture that is kept
+                t = max(0, t - frame)
         self.asked = (self.media, self.stream, t)
         if self.showing is None:
             self._fetch()
@@ -257,12 +301,28 @@ class Timeline(QWidget):
 
     def _got_frame(self, want, image):
         self.showing = None
-        if want[0] is self.media and not image.isNull() and (self.dragging or self.hide_popup.isActive()):
-            self.popup.setPixmap(QPixmap.fromImage(image))
+        if want[0] is self.media and not image.isNull() and (
+                self.dragging or self.hover is not None or self.hide_popup.isActive()):
+            self.popup.setPixmap(self._stamped(image, want[2]))
             self.popup.adjustSize()
-            x = self._x(self._ends()[self.active == "end"]) - self.popup.width() / 2
+            at = self._ends()[self.active == "end"] if self.hover is None else self.hover
+            x = self._x(at) - self.popup.width() / 2
             x = max(0, min(x, self.width() - self.popup.width()))
             self.popup.move(self.mapToGlobal(QPoint(int(x), -self.popup.height() - 4)))
             self.popup.show()
         if self.asked is not want and self.asked[0] is self.media:
             self._fetch()
+
+    def _stamped(self, image, t) -> QPixmap:
+        """The picture with its time at the bottom."""
+        pix = QPixmap.fromImage(image)
+        p = QPainter(pix)
+        p.setFont(self.font())
+        text = exact_time(t)
+        box = p.fontMetrics().boundingRect(text).adjusted(-6, -2, 6, 2)
+        box.moveCenter(QPoint(pix.width() // 2, pix.height() - box.height() // 2 - 4))
+        p.fillRect(box, QColor(0, 0, 0, 170))
+        p.setPen(Qt.GlobalColor.white)
+        p.drawText(box, Qt.AlignmentFlag.AlignCenter, text)
+        p.end()
+        return pix
