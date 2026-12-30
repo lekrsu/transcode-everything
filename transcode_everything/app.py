@@ -12,7 +12,7 @@ import traceback
 from PySide6.QtCore import QEvent, QObject, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QFont, QFontDatabase, QIcon, QKeySequence, QShortcut
 from PySide6.QtWidgets import (QAbstractItemView, QAbstractSlider, QAbstractSpinBox, QApplication, QCheckBox, QComboBox, QDialog,
-                               QDialogButtonBox, QFileDialog, QFormLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel,
+                               QDialogButtonBox, QFileDialog, QGroupBox, QHBoxLayout, QHeaderView, QLabel,
                                QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMenu, QMessageBox, QPlainTextEdit,
                                QProgressBar, QPushButton, QScrollArea, QSplitter, QStackedWidget, QTabWidget, QToolButton,
                                QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
@@ -22,7 +22,8 @@ from . import plan as P
 from .cards import TrackCard, combo, dim, fill
 from .clips import ClipStrip
 from .desktop import Awake, notify
-from .formats import MAIN_CODECS, NORMAL_FORMATS, codec_name, encoder_label, family
+from .flow import Chip, Flow
+from .formats import CONTAINERS, CORE_FORMATS, MAIN_CODECS, NORMAL_FORMATS, codec_name, encoder_label, family
 from .join import Clip, JoinError, join
 from .packages import advise
 from .picker import Choice, Picker
@@ -104,7 +105,8 @@ class Window(QMainWindow):
     def __init__(self, files=()):
         super().__init__()
         self.setWindowTitle("Transcode Everything")
-        self.resize(1120, 760)
+        room = self.screen().availableSize()
+        self.resize(min(1280, room.width()), min(900, room.height() - 40))
         self.setAcceptDrops(True)
         self.caps = None
         self.items: list = []
@@ -223,7 +225,9 @@ class Window(QMainWindow):
         self.title.setWordWrap(True)
         self.about = dim(QLabel())
         box.addWidget(self.title)
-        box.addWidget(self.about)
+        tools = QHBoxLayout()
+        tools.addWidget(self.about, 1)
+        box.addLayout(tools)
 
         self.outcome = QGroupBox()
         ob = QHBoxLayout(self.outcome)
@@ -244,30 +248,41 @@ class Window(QMainWindow):
         inner = QVBoxLayout(self.form)
         inner.setContentsMargins(0, 0, 0, 0)
         box.addWidget(self.form, 1)
-        row = QHBoxLayout()
-        row.addWidget(QLabel("Save as"))
-        self.format = Picker()
-        self.format.setMinimumWidth(190)
+        self.format = Picker("All formats")
+        self.format.setToolTip("Every format this FFmpeg can write. Type to search.")
         self.format.currentIndexChanged.connect(self.format_picked)
-        row.addWidget(self.format)
+        formats = QWidget()
+        flow = Flow(formats)
+        self.format_chips: list = []  # (heading, kind, {format: button})
+        for kind, heading in GROUPS:
+            common = [c for c in CONTAINERS if c.kind == kind and c.id in NORMAL_FORMATS]
+            if common:
+                head = QLabel(f"<b>{heading}</b>")
+                head.setContentsMargins(8 if self.format_chips else 0, 0, 0, 0)
+                flow.addWidget(head)
+                chips = {c.id: Chip(c.label.split(" ")[0], c.label, lambda i=c.id: self.press_format(i)) for c in common}
+                for b in chips.values():
+                    flow.addWidget(b)
+                self.format_chips.append((head, kind, chips))
+        flow.addWidget(self.format)
+        inner.addWidget(formats)
         goal = QToolButton(text="Quick choices")
         goal.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         menu = QMenu(goal)
         for key, text in P.GOALS.items():
             menu.addAction(text, lambda k=key: self.goal(k))
         goal.setMenu(menu)
-        row.addWidget(goal)
+        tools.addWidget(goal)
         self.all_btn = QPushButton("Use for all files")
         self.all_btn.setToolTip("Give every other file these settings")
         self.all_btn.clicked.connect(self.use_for_all)
-        row.addWidget(self.all_btn)
-        row.addStretch(1)
+        tools.addWidget(self.all_btn)
         extra = QPushButton("Add audio or subtitles")
         extra.setToolTip("Tracks from another file that play along with this one, such as another language.\n"
                          "To play files one after another, use Join at the top.")
         extra.clicked.connect(self.add_tracks)
-        row.addWidget(extra)
-        inner.addLayout(row)
+        tools.addWidget(extra)
+        self.tools = goal, self.all_btn, extra
 
         self.strip = ClipStrip()
         self.strip.changed.connect(self.rejoin)
@@ -278,8 +293,7 @@ class Window(QMainWindow):
         self.scroll.setFrameShape(QScrollArea.Shape.NoFrame)
         inner.addWidget(self.scroll, 1)
 
-        trim = QGroupBox("Trim")
-        tb = QVBoxLayout(trim)
+        tb = QVBoxLayout()
         cut = QHBoxLayout()
         self.t0, self.t1 = QLineEdit(), QLineEdit()
         self.t0.setPlaceholderText("Start")
@@ -309,7 +323,7 @@ class Window(QMainWindow):
         low.addWidget(self.kept)
         low.addWidget(self.whole)
         tb.addLayout(low)
-        inner.addWidget(trim)
+        inner.addLayout(tb)
 
         out = QHBoxLayout()
         self.dir_btn = QPushButton(QIcon.fromTheme("folder"), "")
@@ -323,35 +337,37 @@ class Window(QMainWindow):
         out.addWidget(self.name, 1)
         out.addWidget(self.ext)
         self.adv_btn = QToolButton(text="Advanced", checkable=True)
-        self.adv_btn.toggled.connect(lambda on: self.adv.setVisible(on))
+        self.adv_btn.setToolTip("More codecs and formats, FFmpeg options and the command")
+        self.adv_btn.toggled.connect(self.set_advanced)
         out.addWidget(self.adv_btn)
         inner.addLayout(out)
+        self.adv = QWidget()
+        self.adv.hide()
+        adv = QVBoxLayout(self.adv)
+        adv.setContentsMargins(0, 0, 0, 0)
+        low = QHBoxLayout()
+        self.decode = combo([("auto", "GPU when it can"), ("cpu", "CPU only")])
+        self.decode.currentIndexChanged.connect(lambda _: self.edit(decode=self.decode.currentData()))
+        self.meta, self.chap = QCheckBox("Keep tags"), QCheckBox("Keep chapters")
+        self.meta.setToolTip("Title, date and other tags")
+        self.meta.toggled.connect(lambda v: self.edit(metadata=v))
+        self.chap.toggled.connect(lambda v: self.edit(chapters=v))
+        self.extra = QLineEdit()
+        self.extra.setToolTip("Added to the FFmpeg command as written")
+        self.extra.textEdited.connect(lambda v: self.edit(extra=v))
+        for x in (QLabel("Read video with"), self.decode, self.meta, self.chap, QLabel("FFmpeg options")):
+            low.addWidget(x)
+        low.addWidget(self.extra, 1)
+        adv.addLayout(low)
+        self.command = QPlainTextEdit(readOnly=True)
+        self.command.setFont(QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont))
+        self.command.setFixedHeight(self.command.fontMetrics().lineSpacing() * 3 + 14)
+        self.command.setToolTip("The FFmpeg command for these settings")
+        adv.addWidget(self.command)
+        inner.addWidget(self.adv)
         self.warn = QLabel()
         self.warn.setWordWrap(True)
         inner.addWidget(self.warn)
-        self.adv = QWidget()
-        self.adv.hide()
-        inner.addWidget(self.adv)
-        form = QFormLayout(self.adv)
-        self.decode = combo([("auto", "GPU when it can"), ("cpu", "CPU only")])
-        self.decode.currentIndexChanged.connect(lambda _: self.edit(decode=self.decode.currentData()))
-        form.addRow("Read video with", self.decode)
-        keep = QHBoxLayout()
-        self.meta, self.chap = QCheckBox("Title, date and other tags"), QCheckBox("Chapters")
-        self.meta.toggled.connect(lambda v: self.edit(metadata=v))
-        self.chap.toggled.connect(lambda v: self.edit(chapters=v))
-        keep.addWidget(self.meta)
-        keep.addWidget(self.chap)
-        keep.addStretch(1)
-        form.addRow("Keep", keep)
-        self.extra = QLineEdit()
-        self.extra.setPlaceholderText("Added to the FFmpeg command as written")
-        self.extra.textEdited.connect(lambda v: self.edit(extra=v))
-        form.addRow("Extra options", self.extra)
-        self.command = QPlainTextEdit(readOnly=True)
-        self.command.setFont(QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont))
-        self.command.setFixedHeight(84)
-        form.addRow("Command", self.command)
         return w
 
     # ---- this computer ---------------------------------------------------------
@@ -548,11 +564,12 @@ class Window(QMainWindow):
         for kind, heading in GROUPS:
             if kind == "image" and not any(t.type == "video" for t in p.tracks):
                 continue
-            group = [Choice(c.id, c.label, group=heading, normal=c.id in NORMAL_FORMATS) for c in self.caps.containers() if c.kind == kind]
+            group = [Choice(c.id, c.label, group=heading) for c in self.caps.containers() if c.kind == kind]
             if kind == "other":
                 group.sort(key=lambda x: x.text.lower())
             groups += group
         self.format.set_choices(groups, p.container.id)
+        self.show_formats(p)
         self.all_btn.setVisible(len(self.items) > 1)
         self.strip.setVisible(bool(p.media.clips))
         if p.media.clips:
@@ -572,15 +589,49 @@ class Window(QMainWindow):
         box = QVBoxLayout(page)
         box.setContentsMargins(0, 0, 6, 0)
         for t in p.tracks:
-            card = TrackCard(self.caps, p, t)
+            card = TrackCard(self.caps, p, t, self.adv_btn.isChecked())
             card.changed.connect(self.touched)
             card.want_crop.connect(self.find_crop)
             card.want_twin.connect(self.twin)
             box.addWidget(card)
         box.addStretch(1)
         self.scroll.setWidget(page)
-        self.form.setEnabled(it is not self.active and it not in self.queue)
+        self.unlock(it is not self.active and it not in self.queue)
         self.refresh()
+
+    def unlock(self, on):
+        """Allow changes, or not while the file is busy."""
+        for w in (self.form, *self.tools):
+            w.setEnabled(on)
+
+    def show_formats(self, p):
+        """Show the common formats this file has something for, and light the chosen one."""
+        have = {t.type for t in p.tracks}
+        kinds = have | ({"image"} if "video" in have else set())
+        works = {c.id for c in self.caps.containers()}
+        self.format.lit = set()
+        for head, kind, chips in self.format_chips:
+            shown = {i for i in chips if i in works and kind in kinds and (
+                self.adv_btn.isChecked() or i in CORE_FORMATS or kind == p.container.kind != "video" or i == p.container.id)}
+            head.setVisible(bool(shown))
+            for i, b in chips.items():
+                b.setVisible(i in shown)
+                b.setChecked(i == p.container.id)
+            self.format.lit |= shown
+        self.format.update()
+
+    def set_advanced(self, on):
+        self.adv.setVisible(on)
+        if self.item():
+            self.show_formats(self.item().plan)
+            for card in self.scroll.widget().findChildren(TrackCard):
+                card.set_advanced(on)
+
+    def press_format(self, cid):
+        if cid == self.item().plan.container.id:
+            self.show_formats(self.item().plan)  # pressed again: stays lit
+        else:
+            self.format.setCurrentIndex(self.format.findData(cid))
 
     def touched(self):
         it = self.item()
@@ -693,12 +744,12 @@ class Window(QMainWindow):
             P.autofit(self.caps, it.plan)
             it.set("ready")
             it.result = None
-            self.form.setEnabled(True)
+            self.unlock(True)
             self.show_item()
         if c.id in self.caps.d["mux"]:
             learned(None)
         else:
-            self.form.setEnabled(False)
+            self.unlock(False)
             self.warn.setVisible(True)
             self.warn.setText(f"Testing what {c.label} can hold…")
             Worker(lambda: C.learn_container(self.caps, c), learned)

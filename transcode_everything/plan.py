@@ -506,7 +506,7 @@ def check(caps: Caps, plan: Plan) -> list:
     for m in plan.files:
         if m.charset and any(t.media is m and t.action != "drop" for t in plan.tracks):
             warn.append(f"{m.name} is not Unicode, so it is read as {dict(CHARSETS)[m.charset]}. If letters look wrong, "
-                        "change its text encoding under Options.")
+                        "change its text encoding on the track.")
     burns = [t for t in plan.tracks if t.action == "burn"]
     target = next((t for t in live if t.type == "video" and t.action == "encode"), None)
     if burns and not target:
@@ -533,8 +533,7 @@ def check(caps: Caps, plan: Plan) -> list:
                 video_kbps(plan, t)
             w, h = output_size(t)
             if t.codec == "gif" and w * h > 800 * 600 and plan.duration > 3:
-                warn.append("GIF at this size is very slow and makes a huge file. Under Options, try Size 480p and "
-                            "Frame rate 15.")
+                warn.append("GIF at this size is very slow and makes a huge file. Try Size 480p and FPS 15.")
     if len(live) != len([t for t in plan.tracks if t.action != "burn" and t.type != "data"]):
         n = len([t for t in plan.tracks if t.action == "drop" and t.type != "data"])
         warn.append(f"{n} track{'s' if n > 1 else ''} will be left out.")

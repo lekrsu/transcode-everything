@@ -23,6 +23,9 @@ entry points at the folder you cloned, so run it again if you move the folder.
 The first start takes about 15 seconds while the app tries out your FFmpeg encoders and GPU. After that it only lists
 the ones that worked. `./transcode-everything --scan` prints the list.
 
+One press picks a format, or a codec and whether the GPU or the CPU makes it. "Advanced" adds the less common codecs,
+your own FFmpeg options and the finished command.
+
 Tracks are copied when the new format can hold them and converted when it can't. Finished files get a quick check for
 damage, and existing files are never overwritten.
 

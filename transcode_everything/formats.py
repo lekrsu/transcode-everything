@@ -38,10 +38,16 @@ MAIN_CODECS = {
     "audio": ["aac", "opus", "mp3", "ac3", "eac3", "flac", "alac", "pcm_s16le", "pcm_s24le", "vorbis", "dts", "truehd"],
     "subtitle": ["subrip", "ass", "mov_text", "webvtt"],
 }
-# The short lists behind the "Normal" tabs. Everything else is under "All".
+SHORT_NAMES = {"h264": "H.264", "hevc": "H.265", "vvc": "H.266", "prores": "ProRes", "ffv1": "FFV1", "ac3": "AC-3",
+               "eac3": "E-AC-3", "flac": "FLAC", "alac": "ALAC", "pcm_s16le": "PCM 16", "pcm_s24le": "PCM 24",
+               "ass": "ASS"}
+# These get a button of their own. Everything else is in the full list next to them.
 NORMAL_CODECS = {"h264", "hevc", "av1", "vvc", "vp9", "prores", "dnxhd", "ffv1",
                  "aac", "opus", "mp3", "ac3", "eac3", "flac", "alac", "pcm_s16le", "pcm_s24le",
                  "subrip", "ass", "mov_text", "webvtt"}
+# The ones nearly everybody wants. The other buttons wait behind "Advanced".
+CORE_CODECS = {"h264", "hevc", "av1", "aac", "opus", "mp3", "ac3", "flac", "subrip", "ass", "mov_text", "webvtt"}
+CORE_FORMATS = {"mp4", "mkv", "mov", "webm", "gif", "m4a", "mp3", "opus", "flac", "wav"}
 NORMAL_FORMATS = {"mp4", "mkv", "mov", "webm", "avi", "gif", "mp3", "m4a", "flac", "wav", "opus", "ogg",
                   "png", "jpg", "webp", "avif", "srt", "ass", "vtt"}
 # When something must be re-encoded and nobody chose, the first one that fits wins.
@@ -233,6 +239,23 @@ def family(encoder: str) -> str:
         if encoder.endswith("_" + f):
             return f
     return ""
+
+
+def quality_name(k: Knobs) -> str:
+    """What the encoder itself calls its quality scale."""
+    option = k.quality[k.quality.index("{q}") - 1]
+    if option == "-global_quality":
+        return "QP" if "CQP" in k.quality else "Quality"
+    return {"-crf": "CRF", "-qp": "QP", "-qp_i": "QP", "-cq": "CQ", "-q": "Q", "-distance": "Distance"}.get(option, "Quality")
+
+
+def speed_text(label: str, args: list) -> str:
+    """The value FFmpeg gets, then what it means."""
+    for option in ("-preset", "-cpu-used", "-speed", "-compression_level", "-quality"):
+        if option in args:
+            value = args[args.index(option) + 1]
+            return label if value == label.lower() else f"{value} · {label}"
+    return label
 
 
 def encoder_label(encoder: str) -> str:

@@ -3,12 +3,14 @@ from __future__ import annotations
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QPalette
-from PySide6.QtWidgets import (QCheckBox, QComboBox, QDoubleSpinBox, QFormLayout, QFrame, QGridLayout, QHBoxLayout,
-                               QLabel, QLineEdit, QPushButton, QSlider, QSpinBox, QToolButton, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QDoubleSpinBox, QFrame, QHBoxLayout, QLabel, QLineEdit,
+                               QPushButton, QSlider, QSpinBox, QVBoxLayout, QWidget)
 
 from . import plan as P
 from .caps import Caps
-from .formats import LOSSLESS_AUDIO, MAIN_CODECS, NORMAL_CODECS, codec_name, encoder_label, family, knobs
+from .flow import Chip, Flow, field
+from .formats import (CORE_CODECS, LOSSLESS_AUDIO, MAIN_CODECS, NORMAL_CODECS, SHORT_NAMES, codec_name, encoder_label,
+                      family, knobs, quality_name, speed_text)
 from .picker import Choice, Picker
 from .probe import CHARSETS
 
@@ -54,53 +56,47 @@ class TrackCard(QFrame):
     want_crop = Signal(object)
     want_twin = Signal(object)  # use this track twice, or stop doing so
 
-    def __init__(self, caps: Caps, plan: P.Plan, track: P.Track):
+    def __init__(self, caps: Caps, plan: P.Plan, track: P.Track, advanced=False):
         super().__init__()
+        self.advanced = advanced
         self.caps, self.plan, self.t = caps, plan, track
         self.setFrameShape(QFrame.Shape.StyledPanel)
         s = track.stream
-        grid = QGridLayout(self)
-        grid.setColumnStretch(1, 1)
+        box = QVBoxLayout(self)
         kind = QLabel(f"<b>{KIND.get(s.type, s.type)}</b>")
-        kind.setMinimumWidth(80)
-        grid.addWidget(kind, 0, 0)
+        kind.setMinimumWidth(64)
 
-        name = QVBoxLayout()
-        name.setSpacing(0)
-        now = QLabel(s.describe())
-        now.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        now.setWordWrap(True)
-        name.addWidget(now)
         about = [x for x in (s.lang, s.title, "default" if s.default else "", "forced" if s.forced else "",
                              "used again" if track.duplicate else "",
                              f"from {track.media.name}" if track.media is not plan.media else "") if x]
-        if about:
-            name.addWidget(dim(QLabel(" · ".join(about))))
-        grid.addLayout(name, 0, 1)
-        grid.addWidget(QLabel("→"), 0, 2)
+        name = QHBoxLayout()
+        name.addWidget(kind)
+        now = QLabel(s.describe())
+        now.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        name.addWidget(now)
+        more = dim(QLabel(" · ".join(about)))
+        more.setWordWrap(True)
+        name.addWidget(more, 1)
+        box.addLayout(name)
 
-        self.codec = Picker()
-        self.codec.setToolTip("What this track becomes")
+        self.codec = Picker("All codecs")
+        self.codec.setToolTip("Everything this computer can make for this format. Type to search.")
         self.codec.set_choices(self._codec_items(), self._codec_value())
-        self.codec.setMinimumWidth(230)
         self.codec.currentIndexChanged.connect(self._codec_picked)
-        grid.addWidget(self.codec, 0, 3)
-        self.gear = QToolButton(text="Options", checkable=True)
-        self.gear.toggled.connect(self._toggle)
-        grid.addWidget(self.gear, 0, 4)
-        keep = self.gear.sizePolicy()
-        keep.setRetainSizeWhenHidden(True)
-        self.gear.setSizePolicy(keep)
-        self.gear.setVisible(s.type in ("video", "audio", "subtitle"))
+        self.chips: list = []  # (button, codec picker value, on the GPU)
+        self.heads: list = []  # (GPU or CPU heading, its buttons)
+        choices = QWidget()
+        flow = Flow(choices)
+        self._chips(flow)
+        flow.addWidget(self.codec)
+        box.addWidget(choices)
 
         self.note = QLabel(track.note)
         self.note.setWordWrap(True)
-        grid.addWidget(self.note, 1, 1, 1, 4)
-        self.main = QWidget()
-        grid.addWidget(self.main, 2, 1, 1, 4)
-        self.more = QWidget()
-        grid.addWidget(self.more, 3, 1, 1, 4)
-        self.more.hide()
+        box.addWidget(self.note)
+        self.body = QVBoxLayout()
+        box.addLayout(self.body)
+        self.main = self.more = None
         self._rebuild()
 
     # ---- codec list ------------------------------------------------------
@@ -126,21 +122,77 @@ class TrackCard(QFrame):
                                     "" if s.type != "video" else "GPU" if x in gpu else "CPU", x in NORMAL_CODECS))
         return items
 
+    def _chips(self, flow):
+        """A button for every common choice. For video that includes where it runs, GPU first."""
+        def chip(text, tip, value, encoder=""):
+            b = Chip(text, tip, lambda: self._choose(value, encoder))
+            self.chips.append((b, value, bool(family(encoder))))
+            self.codec.lit.add(value)
+            flow.addWidget(b)
+        common = [c for c in self.codec.choices if c.normal]
+        for c in common:
+            if not c.value.startswith("="):
+                chip({"copy": "Copy", "burn": "Burn in", "drop": "Leave out"}[c.value], c.text, c.value)
+        codecs = [c.value[1:] for c in common if c.value.startswith("=")]
+        works = {x: self.caps.encoders(x) for x in codecs}
+        groups = [("GPU", True), ("CPU", False)] if self.t.type == "video" else [("", False)]
+        for head, gpu in groups:
+            found = [(x, next((e for e in works[x] if bool(family(e)) == gpu), "")) for x in codecs]
+            found = [(x, e) for x, e in found if e]
+            label = QLabel(f"<b>{head}</b>")
+            label.setContentsMargins(8, 0, 0, 0)
+            flow.addWidget(label)
+            first = len(self.chips)
+            for x, e in found:
+                chip(SHORT_NAMES.get(x, codec_name(x)), f"{codec_name(x)}, made by {e}", "=" + x, e)
+            self.heads.append((label, [b for b, _, _ in self.chips[first:]] if head else []))
+
     def _codec_value(self):
         return "=" + self.t.codec if self.t.action == "encode" else self.t.action
 
     def _codec_picked(self):
-        v = self.codec.currentData()
-        self.t.auto, self.t.note = False, ""
-        if v.startswith("="):
-            P.set_codec(self.caps, self.t, v[1:])
-        else:
-            self.t.action = v
+        self._choose(self.codec.currentData())
+
+    def _choose(self, value, encoder=""):
+        t = self.t
+        same = value == self._codec_value() and (not encoder or bool(family(encoder)) == bool(family(t.encoder)))
+        if same and not t.auto:
+            return self._light()  # pressed again: keep the settings below
+        t.auto, t.note = False, ""
+        if not same:
+            if value.startswith("="):
+                P.set_codec(self.caps, t, value[1:], encoder)
+            else:
+                t.action = value
         self._rebuild()
         self.changed.emit()
 
-    def _toggle(self, on):
-        self.more.setVisible(on)
+    def _light(self):
+        """Show the choice on the buttons and in the list."""
+        now, gpu = self._codec_value(), bool(family(self.t.encoder))
+        for b, value, on_gpu in self.chips:
+            b.setChecked(value == now and (self.t.type != "video" or not value.startswith("=") or on_gpu == gpu))
+        self.codec.blockSignals(True)
+        self.codec.setCurrentIndex(self.codec.findData(now))
+        self.codec.blockSignals(False)
+        self.codec.update()
+        self._show_chips()
+
+    def _show_chips(self):
+        """The usual codecs, plus whatever is chosen. All of them when advanced, or when no usual one fits."""
+        usual = any(value[1:] in CORE_CODECS for _, value, _ in self.chips if value.startswith("="))
+        for b, value, _ in self.chips:
+            b.setVisible(self.advanced or not usual or not value.startswith("=") or value[1:] in CORE_CODECS or b.isChecked())
+        for label, buttons in self.heads:
+            label.setVisible(any(not b.isHidden() for b in buttons))
+        others = any(c.value not in self.codec.lit for c in self.codec.choices)
+        self.codec.setVisible(others and (self.advanced or self.codec.currentData() not in self.codec.lit))
+
+    def set_advanced(self, on):
+        self.advanced = on
+        self._show_chips()
+        if self.extra_box:
+            self.extra_box.setVisible(on or bool(self.t.extra))  # never hide what is in use
 
     # ---- controls ----------------------------------------------------------
     def _set(self, **kw):
@@ -152,22 +204,29 @@ class TrackCard(QFrame):
     def _rebuild(self):
         self.note.setText(self.t.note)
         self.note.setVisible(bool(self.t.note))
+        self._light()
         for w in (self.main, self.more):
-            if w.layout():
-                QWidget().setLayout(w.layout())  # hands the old layout and its widgets to a throwaway parent
+            if w:
+                self.body.removeWidget(w)
+                w.hide()
+                w.deleteLater()  # later: the control that was just used may be inside
+        self.main, self.more = QWidget(), QWidget()
+        self.body.addWidget(self.main)
+        self.body.addWidget(self.more)
         encode = self.t.action == "encode"
-        self.main.setVisible(encode and self.t.type in ("video", "audio"))
         if encode and self.t.type == "video":
             self._video()
         elif encode and self.t.type == "audio":
             self._audio()
-        self.default_box = None
+        else:
+            self.main.hide()
+        self.default_box = self.extra_box = None
         # Burned-in subtitles have one option left: how to read the letters.
-        keep = self.t.action in ("copy", "encode") or self.t.action == "burn" and bool(self.t.media.charset)
-        self.gear.setEnabled(keep)
-        self.more.setVisible(keep and self.gear.isChecked())
-        if keep and self.t.type in ("video", "audio", "subtitle"):
+        if self.t.type in ("video", "audio", "subtitle") and (
+                self.t.action in ("copy", "encode") or self.t.action == "burn" and self.t.media.charset):
             self._options()
+        else:
+            self.more.hide()
 
     def _row(self):
         row = QHBoxLayout(self.main)
@@ -211,15 +270,18 @@ class TrackCard(QFrame):
             sl.setInvertedControls(not k.higher_better)
             sl.setMinimumWidth(110)
             sl.setValue(t.quality if t.quality is not None else k.default)
-            text = QLabel(quality_text(k, sl.value()))
-            text.setMinimumWidth(105)
+            exact = QSpinBox(minimum=k.lo, maximum=k.hi, value=sl.value())
+            exact.setToolTip(f"{k.lo} to {k.hi}, {'higher' if k.higher_better else 'lower'} is better. "
+                             f"{k.default} is a good start.")
 
             def moved(v):
-                text.setText(quality_text(k, v))
+                exact.setValue(v)
                 self._set(quality=v)
             sl.valueChanged.connect(moved)
+            exact.valueChanged.connect(sl.setValue)
+            row.addWidget(QLabel(quality_name(k)))
+            row.addWidget(exact)
             row.addWidget(sl, 1)
-            row.addWidget(text)
         elif t.rate_mode == "bitrate":
             sp = QSpinBox(minimum=50, maximum=800000, singleStep=500, suffix=" kb/s", value=t.kbps)
             sp.valueChanged.connect(lambda v: self._set(kbps=v))
@@ -230,7 +292,7 @@ class TrackCard(QFrame):
             sz.valueChanged.connect(lambda v: self._set(size_mb=v))
             row.addWidget(sz)
         if len(k.speeds) > 1:
-            sp = combo([(i, l) for i, (l, _) in enumerate(k.speeds)], t.speed if t.speed is not None else k.speed,
+            sp = combo([(i, speed_text(l, a)) for i, (l, a) in enumerate(k.speeds)], t.speed if t.speed is not None else k.speed,
                        k.speed_name)
             sp.currentIndexChanged.connect(lambda _: self._set(speed=sp.currentData()))
             row.addWidget(sp)
@@ -257,12 +319,11 @@ class TrackCard(QFrame):
 
     def _options(self):
         t, s = self.t, self.t.stream
-        form = QFormLayout(self.more)
-        form.setContentsMargins(0, 4, 0, 0)
+        flow = Flow(self.more)
 
-        def add(label, w):
-            form.addRow(label, w)
-            return w
+        def add(label, *w):
+            flow.addWidget(field(label, *w))
+            return w[0]
 
         def choose(label, attr, items, tip="", editable=False):
             box = combo([], tip=tip)
@@ -277,9 +338,10 @@ class TrackCard(QFrame):
                 box.currentIndexChanged.connect(lambda _: self._set(**{attr: box.currentData()}))
             return add(label, box)
 
-        def line(label, attr, hint="", value=None):
+        def line(label, attr, width, tip="", value=None):
             e = QLineEdit(getattr(t, attr) if value is None else value)
-            e.setPlaceholderText(hint)
+            e.setFixedWidth(width)
+            e.setToolTip(tip)
             e.textEdited.connect(lambda v: self._set(**{attr: v}))
             return add(label, e)
 
@@ -295,11 +357,11 @@ class TrackCard(QFrame):
             return
         if t.action == "encode" and t.type == "video":
             short = min(s.width, s.height)
-            choose("Size", "resolution", [("", f"Same as source ({s.width}×{s.height})")] + [
+            choose("Size", "resolution", [("", f"Source ({s.width}×{s.height})")] + [
                 (str(h), f"{h}p" if h < short else f"{h}p (already smaller)")
                 for h in (4320, 2160, 1440, 1080, 720, 576, 480, 360) if h < short or str(h) == t.resolution],
                 "These never enlarge the picture. To enlarge it, type an exact size such as 1920x1080", editable=True)
-            choose("Frame rate", "fps", [("", f"Same as source ({s.fps:.5g})")] + [
+            choose("FPS", "fps", [("", f"Source ({s.fps:.5g})")] + [
                 (f, l) for f, l in (("24000/1001", "23.976"), ("24", "24"), ("25", "25"), ("30000/1001", "29.97"),
                                     ("30", "30"), ("50", "50"), ("60", "60"))], editable=True)
             enc = self.caps.encoder(t.encoder)
@@ -307,50 +369,50 @@ class TrackCard(QFrame):
             fmts = ([f for d, f in ((8, "nv12"), (10, "p010le")) if d in depths] if depths else enc.get("pix_fmts", []))
             names = {"nv12": "8-bit 4:2:0", "p010le": "10-bit 4:2:0", "yuv420p": "8-bit 4:2:0 (yuv420p)",
                      "yuv420p10le": "10-bit 4:2:0 (yuv420p10le)"}
-            choose("Colour depth", "pix_fmt", [("", "Automatic")] + [(f, names.get(f, f)) for f in fmts])
+            choose("Pixels", "pix_fmt", [("", "Auto")] + [(f, names.get(f, f)) for f in fmts])
             if s.hdr:
                 choose("HDR", "hdr", [("auto", f"Keep {s.hdr} if the format can"), ("keep", "Always keep"),
                                       ("sdr", "Convert to SDR")])
             choose("Rotate", "rotate", [(0, "No"), (90, "90° right"), (180, "180°"), (270, "90° left")])
-            box = QHBoxLayout()
             crop = QLineEdit(t.crop)
-            crop.setPlaceholderText("width:height:x:y")
+            crop.setPlaceholderText("w:h:x:y")
+            crop.setFixedWidth(120)
             crop.textEdited.connect(lambda v: self._set(crop=v.strip()))
             find = QPushButton("Find black bars")
             find.clicked.connect(lambda: (find.setEnabled(False), find.setText("Looking…"), self.want_crop.emit(self)))
-            box.addWidget(crop, 1)
-            box.addWidget(find)
-            form.addRow("Crop", box)
+            add("Crop", crop, find)
             de = QCheckBox("Deinterlace")
             de.setChecked(t.deinterlace)
             de.toggled.connect(lambda v: self._set(deinterlace=v))
-            form.addRow("", de)
-            sm = QCheckBox(f"Smoother motion: {s.fps * 2:.5g} instead of {s.fps:.5g} frames per second")
+            sm = QCheckBox(f"to {s.fps * 2:.5g} fps")
             sm.setChecked(t.smooth)
             sm.setEnabled(t.deinterlace)
-            sm.setToolTip("Makes a full picture of each half picture. The file gets larger.")
+            sm.setToolTip("Smoother motion: makes a full picture of each half picture. The file gets larger.")
             sm.toggled.connect(lambda v: self._set(smooth=v))
             de.toggled.connect(sm.setEnabled)
-            form.addRow("", sm)
+            add("", de, sm)
         if t.action == "encode" and t.type == "audio":
-            choose("Sample rate", "rate", [(0, "Automatic")] + [(r, f"{r / 1000:g} kHz") for r in
+            choose("Sample rate", "rate", [(0, "Auto")] + [(r, f"{r / 1000:g} kHz") for r in
                                                                (22050, 32000, 44100, 48000, 88200, 96000, 192000)])
             g = QDoubleSpinBox(minimum=-30, maximum=30, singleStep=1, suffix=" dB", value=t.gain)
             g.valueChanged.connect(lambda v: self._set(gain=v))
             add("Volume", g)
-        line("Language", "lang", "Three letters, such as eng or dan", s.lang if t.lang is None else t.lang)
-        line("Title", "title", value=s.title if t.title is None else t.title)
-        d = QCheckBox("Play this track by default")
+        line("Language", "lang", 48, "Three letters, such as eng or dan", s.lang if t.lang is None else t.lang)
+        line("Title", "title", 170, value=s.title if t.title is None else t.title)
+        d = QCheckBox("Default")
+        d.setToolTip("Play this track by default")
         d.setChecked(s.default if t.default is None else t.default)
         d.toggled.connect(self._default)
         self.default_box = d
-        form.addRow("", d)
+        add("", d)
         if t.action == "encode":
-            line("Extra FFmpeg options", "extra", "For this track only, such as -tune film")
-        twin = QPushButton("Remove this copy" if t.duplicate else "Use this track twice")
+            extra = line("FFmpeg options", "extra", 200, "For this track only, such as -tune film")
+            self.extra_box = extra.parentWidget()  # with its label
+            self.extra_box.setVisible(self.advanced or bool(t.extra))
+        twin = QPushButton("Remove this copy" if t.duplicate else "Use twice")
         twin.setToolTip("For example to keep the original sound and add a stereo AAC version")
         twin.clicked.connect(lambda: self.want_twin.emit(self))
-        form.addRow("", twin)
+        add("", twin)
 
     def _default(self, on):
         P.set_default(self.plan, self.t, on)
@@ -360,9 +422,3 @@ class TrackCard(QFrame):
                 card.default_box.setChecked(False)
                 card.default_box.blockSignals(False)
         self._set()
-
-
-def quality_text(k, v) -> str:
-    better = (v - k.default if k.higher_better else k.default - v) / max(1, k.hi - k.lo)
-    word = ("Excellent" if better > 0.1 else "High" if better > -0.05 else "Medium" if better > -0.16 else "Low")
-    return f"{v} · {word}"

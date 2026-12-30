@@ -9,7 +9,7 @@ import pytest
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtCore import QPoint, Qt  # noqa: E402
 from PySide6.QtTest import QTest  # noqa: E402
-from PySide6.QtWidgets import QApplication, QMessageBox, QTabWidget  # noqa: E402
+from PySide6.QtWidgets import QApplication, QMessageBox, QTreeWidget  # noqa: E402
 
 from conftest import ff  # noqa: E402
 from transcode_everything.app import MachineDialog, Window  # noqa: E402
@@ -46,6 +46,7 @@ def notes(monkeypatch):
 @pytest.fixture
 def win(qt, caps, clips, tmp_path, notes):
     w = Window([str(clips / "movie.mkv"), str(clips / "hdr.mkv"), str(clips / "song.flac")])
+    w.resize(1280, 900)  # the off-screen display is tiny
     w.show()
     until(qt, lambda: len(w.items) == 3)
     for i in w.items:
@@ -70,8 +71,6 @@ def test_convert_all(qt, win, tmp_path, notes):
     shot(win, "1-loaded")
     c = cards(win)[0]
     pick(c.codec, "=hevc")
-    c.gear.setChecked(True)
-    win.adv_btn.setChecked(True)
     qt.processEvents()
     shot(win, "2-options")
     assert "hevc" in win.command.toPlainText() and "/in0" not in win.command.toPlainText()
@@ -114,42 +113,97 @@ def test_every_codec_can_be_picked(qt, win):
 def popup(qt, picker):
     picker.showPopup()
     qt.processEvents()
-    tabs = picker.popup.findChild(QTabWidget)
-    rows = {}
-    for i in range(tabs.count()):
-        tree = tabs.widget(i)
-        rows[tabs.tabText(i)] = [(tree.topLevelItem(n).data(0, 0x100), tree.topLevelItem(n).text(1))
-                                 for n in range(tree.topLevelItemCount())]
-    return tabs, rows
+    tree = picker.popup.findChild(QTreeWidget)
+    return tree, {tree.topLevelItem(n).data(0, 0x100): tree.topLevelItem(n) for n in range(tree.topLevelItemCount())}
 
 
-def test_normal_and_all_tabs(qt, win):
+def chip(card, value, gpu=False):
+    return next(b for b, v, g in card.chips if (v, g) == (value, gpu))
+
+
+def lit(card):
+    return [(v, g) for b, v, g in card.chips if b.isChecked()]
+
+
+def test_full_lists(qt, win):
     pick(win.format, "mkv")
     box = cards(win)[0].codec
-    tabs, rows = popup(qt, box)
-    shot(box.popup, "6-normal")
-    assert tabs.currentIndex() == 0 and len(rows["Normal"]) < 15 < len(rows["All"])
-    for r in rows.values():
-        badges = [b for _, b in r if b]
-        assert badges == sorted(badges, reverse=True)  # every GPU row is above every CPU row
-    everything = tabs.widget(1)
-    tabs.setCurrentIndex(1)
-    qt.processEvents()
-    shot(box.popup, "7-all")
-    row = next(everything.topLevelItem(n) for n in range(everything.topLevelItemCount())
-               if everything.topLevelItem(n).data(0, 0x100) == "=mpeg2video")
-    everything.itemClicked.emit(row, 0)
-    everything.itemActivated.emit(row, 0)
-    assert box.popup is None and cards(win)[0].t.codec == "mpeg2video"
-    tabs, _ = popup(qt, box)
-    assert tabs.tabText(tabs.currentIndex()) == "All"  # opens where the choice is
-    box.hidePopup()
-    tabs, rows = popup(qt, win.format)
-    shot(win.format.popup, "8-formats")
-    tree = tabs.widget(0)
-    row = next(tree.topLevelItem(n) for n in range(tree.topLevelItemCount()) if tree.topLevelItem(n).data(0, 0x100) == "webm")
+    tree, rows = popup(qt, box)
+    shot(box.popup, "6-codecs")
+    badges = [r.text(1) for r in rows.values() if r.text(1)]
+    assert len(rows) > 15 and badges == sorted(badges, reverse=True)  # every GPU row is above every CPU row
+    row = rows["=mpeg2video"]
     tree.itemClicked.emit(row, 0)
+    tree.itemActivated.emit(row, 0)
+    assert box.popup is None and cards(win)[0].t.codec == "mpeg2video" and lit(cards(win)[0]) == []
+    tree, rows = popup(qt, win.format)
+    shot(win.format.popup, "8-formats")
+    tree.itemClicked.emit(rows["webm"], 0)
     assert win.item().plan.container.id == "webm"
+
+
+def test_advanced(qt, win):
+    pick(win.format, "mkv")
+    v, a = cards(win)[:2]
+
+    def shown(card):
+        return {value for b, value, _ in card.chips if b.isVisibleTo(card)} - {"copy", "drop"}
+    assert shown(v) <= {"=h264", "=hevc", "=av1"} and shown(a) <= {"=aac", "=opus", "=mp3", "=ac3", "=flac"}
+    assert not win.command.isVisible() and not v.codec.isVisibleTo(v)
+    pick(v.codec, "=ffv1")
+    qt.processEvents()
+    assert "=ffv1" in shown(v) and not v.extra_box.isVisibleTo(v)  # what is chosen always shows
+    win.adv_btn.click()
+    assert "=vp9" in shown(v) and win.command.isVisible() and v.codec.isVisibleTo(v) and v.extra_box.isVisibleTo(v)
+    shot(win, "15-advanced")
+    win.list.setCurrentRow(1)
+    assert cards(win)[0].advanced  # stays on for the next file
+    win.adv_btn.click()
+    pick(win.format, "wav")
+    win.list.setCurrentRow(0)
+    pick(win.format, "wav")
+    assert "=pcm_s24le" in shown(cards(win)[1])  # none of the usual ones fit
+
+
+def test_nothing_in_use_is_hidden(qt, win):
+    pick(win.format, "webm")
+    enc = win.caps.d["encoders"]  # a GPU that only makes VP9
+    for n in [n for n in enc if n.startswith("av1_")]:
+        del enc[n]
+    enc["vp9_vaapi"] = {"ok": True, "codec": "vp9", "type": "video", "depths": [8]}
+    win.show_item()
+    c = cards(win)[0]
+    pick(c.codec, "=av1")
+    gpu, cpu = [label for label, _ in c.heads]
+    assert gpu.isHidden() and not cpu.isHidden()  # no heading without buttons
+    win.adv_btn.click()
+    assert not gpu.isHidden()
+    c._set(extra="-g 48")
+    win.adv_btn.click()
+    assert not c.extra_box.isHidden()
+
+
+def test_one_press(qt, win, caps):
+    """Common codecs, where they run, and formats take one click and stay in step with the lists."""
+    formats = {i: b for _, _, chips in win.format_chips for i, b in chips.items()}
+    formats["mkv"].click()
+    qt.processEvents()
+    assert win.item().plan.container.id == "mkv" and [i for i, b in formats.items() if b.isChecked()] == ["mkv"]
+    c = cards(win)[0]
+    assert lit(c) == [("copy", False)]
+    chip(c, "=hevc").click()
+    assert c.t.encoder == "libx265" and c.codec.currentData() == "=hevc" and lit(c) == [("=hevc", False)]
+    c._set(quality=30)
+    chip(c, "=hevc").click()  # again: nothing is lost
+    assert c.t.quality == 30 and lit(c) == [("=hevc", False)]
+    gpus = [v for _, v, g in c.chips if g]
+    if gpus:
+        order = [g for _, v, g in c.chips if v.startswith("=")]
+        assert order == sorted(order, reverse=True)  # GPU first
+        chip(c, gpus[0], True).click()
+        assert c.t.encoder == caps.encoders(gpus[0][1:])[0] and lit(c) == [(gpus[0], True)]
+    chip(c, "drop").click()
+    assert c.t.action == "drop" and not c.more.isVisibleTo(c)
 
 
 def test_mistakes_are_explained(qt, win):
@@ -295,15 +349,12 @@ def test_machine_dialog(qt, win, caps):
 def test_default_and_twice_in_the_window(qt, win):
     pick(win.format, "mkv")
     a, b = [c for c in cards(win) if c.t.type == "audio"]
-    for c in (a, b):
-        c.gear.setChecked(True)
     a.default_box.setChecked(True)
     b.default_box.setChecked(True)
     assert not a.default_box.isChecked() and (a.t.default, b.t.default) == (False, True)
     a.want_twin.emit(a)
     until(qt, lambda: len([c for c in cards(win) if c.t.type == "audio"]) == 3)
     twin = next(c for c in cards(win) if c.t.duplicate)
-    twin.gear.setChecked(True)
     qt.processEvents()
     shot(win, "12-twice")
     twin.want_twin.emit(twin)
@@ -319,7 +370,7 @@ def test_burned_subtitles_can_change_encoding(qt, win, tmp_path):
     p.tracks.append(P.Track(m, m.streams[0], action="burn", auto=False))
     win.show_item()
     card = cards(win)[-1]
-    assert card.gear.isEnabled() and "Western European" in win.warn.text()
+    assert card.more.isVisibleTo(card) and "Western European" in win.warn.text()
     pick(card.more.findChildren(type(win.decode))[0], "cp1251")
     assert "Cyrillic" in win.warn.text()
 

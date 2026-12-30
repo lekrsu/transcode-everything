@@ -1,10 +1,10 @@
-"""A drop-down list with a Normal tab and an All tab."""
+"""A drop-down list with headings, for everything that has no button of its own."""
 from __future__ import annotations
 
 from dataclasses import dataclass
 
 from PySide6.QtCore import QPoint, Qt
-from PySide6.QtWidgets import QComboBox, QFrame, QHeaderView, QTabWidget, QTreeWidget, QTreeWidgetItem, QVBoxLayout
+from PySide6.QtWidgets import QComboBox, QFrame, QHeaderView, QTreeWidget, QTreeWidgetItem, QVBoxLayout
 
 ROLE = Qt.ItemDataRole.UserRole
 
@@ -16,16 +16,21 @@ class Choice:
     short: str = ""  # shown in the list
     group: str = ""  # heading it is listed under
     badge: str = ""  # right-hand column
-    normal: bool = True
+    normal: bool = True  # common enough for a button of its own
 
 
 class Picker(QComboBox):
     """Behaves like any combo box; only the opened list is different."""
 
-    def __init__(self, parent=None):
+    def __init__(self, resting="", parent=None):
         super().__init__(parent)
+        self.resting = resting  # shown while the choice is already lit on a button
+        self.lit: set = set()  # values that have a button
         self.choices: list = []
         self.popup = None
+        # Narrow, so it fits after the buttons; the opened list is wider.
+        self.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.setMinimumContentsLength(9)
 
     def set_choices(self, choices, current=None):
         self.blockSignals(True)
@@ -36,6 +41,11 @@ class Picker(QComboBox):
         self.setCurrentIndex(max(self.findData(current), 0))
         self.blockSignals(False)
 
+    def initStyleOption(self, option):
+        super().initStyleOption(option)
+        if self.currentData() in self.lit:
+            option.currentText = self.resting
+
     def showPopup(self):
         self.popup = pop = QFrame(self, Qt.WindowType.Popup)
         pop.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
@@ -43,20 +53,10 @@ class Picker(QComboBox):
         pop.setFrameShape(QFrame.Shape.StyledPanel)
         box = QVBoxLayout(pop)
         box.setContentsMargins(4, 4, 4, 4)
-        tabs = QTabWidget()
-        box.addWidget(tabs)
-        normal = [c for c in self.choices if c.normal]
-        now = self.currentData()
-        # Without a common choice in it, a Normal tab would be a dead end.
-        if len(normal) < len(self.choices) and any(c.group for c in normal):
-            tabs.addTab(self._list(normal, now), "Normal")
-        tabs.addTab(self._list(self.choices, now), "All")
-        if tabs.count() > 1 and now not in [c.value for c in normal]:
-            tabs.setCurrentIndex(1)
-        tabs.tabBar().setVisible(tabs.count() > 1)
-        rows = max(tabs.widget(i).topLevelItemCount() for i in range(tabs.count()))
-        tree = tabs.currentWidget()
-        height = min(460, 60 + rows * max(20, tree.sizeHintForRow(0)))
+        tree = self._list(self.choices, self.currentData())
+        box.addWidget(tree)
+        rows = tree.topLevelItemCount()
+        height = min(560, 14 + rows * max(20, tree.sizeHintForRow(0)))
         pop.resize(max(self.width(), 340), height)
         below = self.mapToGlobal(QPoint(0, self.height()))
         screen = self.screen().availableGeometry()
@@ -94,7 +94,7 @@ class Picker(QComboBox):
                     head.setFont(0, font)
                     tree.addTopLevelItem(head)
                     head.setFirstColumnSpanned(True)
-            row = QTreeWidgetItem([("   " if group else "") + (c.short or c.text), c.badge])
+            row = QTreeWidgetItem([c.short or c.text, c.badge])
             row.setData(0, ROLE, c.value)
             tree.addTopLevelItem(row)
             if c.value == now:
