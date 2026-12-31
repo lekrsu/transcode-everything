@@ -3,7 +3,7 @@
 A Linux desktop app for converting video, audio, pictures and subtitles with FFmpeg. You pick what happens to each
 track in a file: copy it, convert it, or leave it out.
 
-![The main window: a video and a picture joined, with a preview above the timeline](docs/screenshot.webp)
+![The main window: a video with its format, track settings and timeline, each on a card](docs/screenshot.webp)
 
 ## Install
 

@@ -1,8 +1,32 @@
-"""Rows of buttons and fields that wrap when the window is narrow."""
+"""Rows of buttons and fields that wrap when the window is narrow, and the cards that group them."""
 from __future__ import annotations
 
-from PySide6.QtCore import QPoint, QRect, QSize, Qt
+from PySide6.QtCore import QPoint, QRect, QRectF, QSize, Qt
+from PySide6.QtGui import QPainter, QPalette
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QLayout, QToolButton, QWidget
+
+
+class Card(QWidget):
+    """A background that shows what belongs together. A card inside a card stands out a little more."""
+
+    def __init__(self, heading="", flow=False):
+        super().__init__()
+        self.setContentsMargins(8, 6, 8, 6)
+        self.flow = Flow(self) if flow else None
+        if flow and heading:
+            label = QLabel(f"<b>{heading}</b>")
+            label.setContentsMargins(0, 0, 4, 0)
+            self.flow.addWidget(label)
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        color = self.palette().color(QPalette.ColorRole.WindowText)  # see-through, so it fits light and dark themes
+        color.setAlphaF(0.12)
+        p.setPen(color)
+        color.setAlphaF(0.045)
+        p.setBrush(color)
+        p.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), 6, 6)
 
 
 class Flow(QLayout):
@@ -40,13 +64,20 @@ class Flow(QLayout):
         self._place(rect, True)
 
     def sizeHint(self):
-        return self.minimumSize()
+        """Everything on one row."""
+        shown = [i.sizeHint().width() for i in self.items if not i.isEmpty()]
+        width = sum(shown) + self.gap * max(0, len(shown) - 1)
+        return QSize(width, self.heightForWidth(width))
 
     def minimumSize(self):
         size = QSize()
         for i in self.items:
             size = size.expandedTo(i.minimumSize())
         return size
+
+    @staticmethod
+    def _height(item, width):
+        return item.heightForWidth(width) if item.hasHeightForWidth() else item.sizeHint().height()
 
     def _place(self, rect, move):
         rows, row, x = [], [], 0
@@ -63,9 +94,9 @@ class Flow(QLayout):
             rows.append(row)
         y = 0
         for row in rows:
-            high = max(i.sizeHint().height() for i, _, _ in row)
+            high = max(self._height(i, w) for i, _, w in row)
             for i, x, w in row if move else []:
-                h = i.sizeHint().height()
+                h = self._height(i, w)
                 i.setGeometry(QRect(QPoint(rect.x() + x, rect.y() + y + (high - h) // 2), QSize(w, h)))
             y += high + self.gap
         return max(0, y - self.gap)

@@ -5,9 +5,10 @@ import threading
 
 from PySide6.QtCore import QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QIcon, QImage, QKeySequence, QPixmap, QShortcut
-from PySide6.QtWidgets import (QAbstractItemView, QDoubleSpinBox, QGroupBox, QHBoxLayout, QLabel, QListView, QListWidget, QListWidgetItem,
+from PySide6.QtWidgets import (QAbstractItemView, QDoubleSpinBox, QHBoxLayout, QLabel, QListView, QListWidget, QListWidgetItem,
                                QPushButton, QStyledItemDelegate, QStyleOptionViewItem, QVBoxLayout)
 
+from .flow import Card
 from .join import STILL, describe, label
 from .timeline import picture
 
@@ -23,17 +24,19 @@ class Below(QStyledItemDelegate):
         option.decorationAlignment = option.displayAlignment = Qt.AlignmentFlag.AlignCenter
 
 
-class ClipStrip(QGroupBox):
+class ClipStrip(Card):
     changed = Signal(list)  # the clips in their new order
     add = Signal()
     separate = Signal()
     _image = Signal(object, object)
 
     def __init__(self):
-        super().__init__("Clips, in playing order")
+        super().__init__()
         self.icons: dict = {}
         self.clips: list = []
         box = QVBoxLayout(self)
+        box.setContentsMargins(0, 0, 0, 0)
+        box.addWidget(QLabel("<b>Clips, in playing order</b>"))
         self.about = QLabel()
         self.about.setWordWrap(True)
         box.addWidget(self.about)

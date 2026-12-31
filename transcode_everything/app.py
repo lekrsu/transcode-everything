@@ -12,7 +12,7 @@ import traceback
 from PySide6.QtCore import QEvent, QObject, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QFont, QFontDatabase, QIcon, QKeySequence, QShortcut
 from PySide6.QtWidgets import (QAbstractItemView, QAbstractSlider, QAbstractSpinBox, QApplication, QCheckBox, QComboBox, QDialog,
-                               QDialogButtonBox, QFileDialog, QGroupBox, QHBoxLayout, QHeaderView, QLabel,
+                               QDialogButtonBox, QFileDialog, QHBoxLayout, QHeaderView, QLabel,
                                QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMenu, QMessageBox, QPlainTextEdit,
                                QProgressBar, QPushButton, QScrollArea, QSplitter, QStackedWidget, QTabWidget, QToolButton,
                                QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
@@ -22,7 +22,7 @@ from . import plan as P
 from .cards import TrackCard, combo, dim, fill
 from .clips import ClipStrip
 from .desktop import Awake, notify
-from .flow import Chip, Flow
+from .flow import Card, Chip, Flow
 from .formats import CONTAINERS, CORE_FORMATS, MAIN_CODECS, NORMAL_FORMATS, codec_name, encoder_label, family
 from .join import Clip, JoinError, join, lead
 from .packages import advise
@@ -229,8 +229,9 @@ class Window(QMainWindow):
         tools.addWidget(self.about, 1)
         box.addLayout(tools)
 
-        self.outcome = QGroupBox()
+        self.outcome = Card()
         ob = QHBoxLayout(self.outcome)
+        ob.setContentsMargins(0, 0, 0, 0)
         self.outcome_text = QLabel()
         self.outcome_text.setWordWrap(True)
         self.outcome_text.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
@@ -251,19 +252,18 @@ class Window(QMainWindow):
         self.format = Picker("All formats")
         self.format.setToolTip("Every format this FFmpeg can write. Type to search.")
         self.format.currentIndexChanged.connect(self.format_picked)
-        formats = QWidget()
-        flow = Flow(formats)
-        self.format_chips: list = []  # (heading, kind, {format: button})
+        formats = Card("Format", flow=True)
+        flow = formats.flow
+        self.format_chips: list = []  # (card, kind, {format: button})
         for kind, heading in GROUPS:
             common = [c for c in CONTAINERS if c.kind == kind and c.id in NORMAL_FORMATS]
             if common:
-                head = QLabel(f"<b>{heading}</b>")
-                head.setContentsMargins(8 if self.format_chips else 0, 0, 0, 0)
-                flow.addWidget(head)
+                group = Card(heading, flow=True)
+                flow.addWidget(group)
                 chips = {c.id: Chip(c.label.split(" ")[0], c.label, lambda i=c.id: self.press_format(i)) for c in common}
                 for b in chips.values():
-                    flow.addWidget(b)
-                self.format_chips.append((head, kind, chips))
+                    group.flow.addWidget(b)
+                self.format_chips.append((group, kind, chips))
         flow.addWidget(self.format)
         inner.addWidget(formats)
         goal = QToolButton(text="Quick choices")
@@ -294,7 +294,7 @@ class Window(QMainWindow):
         self.scroll.setFrameShape(QScrollArea.Shape.NoFrame)
         inner.addWidget(self.scroll, 1)
 
-        self.trim = QWidget()
+        self.trim = Card()
         tb = QVBoxLayout(self.trim)
         tb.setContentsMargins(0, 0, 0, 0)
         cut = QHBoxLayout()
@@ -328,14 +328,16 @@ class Window(QMainWindow):
         tb.addLayout(low)
         inner.addWidget(self.trim)
 
-        out = QHBoxLayout()
+        save = Card()
+        out = QHBoxLayout(save)
+        out.setContentsMargins(0, 0, 0, 0)
         self.dir_btn = QPushButton(QIcon.fromTheme("folder"), "")
         self.dir_btn.clicked.connect(self.pick_dir)
         self.name = QLineEdit()
         self.name.textEdited.connect(lambda v: self.edit(out_name=v))
         self.ext = QLabel()
         self.ext.setMinimumWidth(48)
-        out.addWidget(QLabel("Save in"))
+        out.addWidget(QLabel("<b>Save in</b>"))
         out.addWidget(self.dir_btn)
         out.addWidget(self.name, 1)
         out.addWidget(self.ext)
@@ -343,8 +345,8 @@ class Window(QMainWindow):
         self.adv_btn.setToolTip("More codecs and formats, FFmpeg options and the command")
         self.adv_btn.toggled.connect(self.set_advanced)
         out.addWidget(self.adv_btn)
-        inner.addLayout(out)
-        self.adv = QWidget()
+        inner.addWidget(save)
+        self.adv = Card()
         self.adv.hide()
         adv = QVBoxLayout(self.adv)
         adv.setContentsMargins(0, 0, 0, 0)
@@ -624,11 +626,11 @@ class Window(QMainWindow):
             kinds = {"image", p.container.kind}
         works = {c.id for c in self.caps.containers()}
         self.format.lit = set()
-        for head, kind, chips in self.format_chips:
+        for group, kind, chips in self.format_chips:
             shown = {i for i in chips if i in works and kind in kinds and (
                 self.adv_btn.isChecked() or i in CORE_FORMATS or kind == p.container.kind != "video"
                 or p.media.still and kind == "image" or i == p.container.id)}
-            head.setVisible(bool(shown))
+            group.setVisible(bool(shown))
             for i, b in chips.items():
                 b.setVisible(i in shown)
                 b.setChecked(i == p.container.id)
