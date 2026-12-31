@@ -7,11 +7,23 @@ track in a file: copy it, convert it, or leave it out.
 
 ## Install
 
-You need FFmpeg, Python 3.11+ and PySide6. On Arch:
+You need FFmpeg, Python 3.11+ and PySide6.
+
+On Debian 13 or newer:
+
+    sudo apt install ffmpeg python3-pyside6.qtwidgets
+
+On Arch:
 
     sudo pacman -S ffmpeg pyside6
 
-GPU encoding also needs your video driver (`mesa`, `intel-media-driver` or `nvidia-utils`).
+Optional: for faster converting on the GPU, install the driver for yours.
+
+- AMD: `mesa-va-drivers` on Debian, `mesa` on Arch
+- Intel: `intel-media-va-driver-non-free` on Debian, `intel-media-driver` on Arch
+- NVIDIA: `nvidia-driver` on Debian, `nvidia-utils` on Arch
+
+On Debian, the Intel and NVIDIA ones need `contrib non-free` in your APT sources.
 
 Clone the repo and run it:
 
@@ -22,8 +34,8 @@ entry points at the folder you cloned, so run it again if you move the folder.
 
 ## Usage
 
-The first start takes about 15 seconds while the app tries out your FFmpeg encoders and GPU. After that it only lists
-the ones that worked. `./transcode-everything --scan` prints the list.
+The first start takes about 15 seconds, or a few minutes on an older laptop, while the app tries out your FFmpeg
+encoders and GPU. After that it only lists the ones that worked. `./transcode-everything --scan` prints the list.
 
 One press picks a format, or a codec and whether the GPU or the CPU makes it. "Advanced" adds the less common codecs,
 your own FFmpeg options and the finished command.
@@ -50,7 +62,8 @@ Add `--join` to make one file out of all of them. `--help` lists the rest.
 
 ## Known limits
 
-- I've only tested GPU encoding on AMD. NVIDIA and Intel are supported on paper.
+- I've only tested GPU encoding on AMD and Intel (VAAPI). NVIDIA is supported on paper.
+- On Debian 13, AV1 can overshoot a target size, and animated WebP isn't offered.
 - Blu-ray and DVD subtitles are images. They can be copied or burned in, but not converted to text.
 - Re-encoding Dolby Vision or HDR10+ may leave you with plain HDR10.
 - Trimming an MPG without re-encoding can garble the first moments of sound.
@@ -58,8 +71,9 @@ Add `--join` to make one file out of all of them. `--help` lists the rest.
 
 ## Tests
 
-    python -m pytest tests
+    python3 -m pytest tests
 
+On Debian they also need `sudo apt install python3-pytest python3-pyside6.qttest`; on Arch, `python-pytest`.
 They convert real files, so they take a couple of minutes.
 
 ## Contributing
