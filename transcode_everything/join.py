@@ -195,7 +195,8 @@ def graph(media: Media, stream: Stream, parts: list, number: int, tonemap: list)
                            f"sample_rates={stream.rate}:channel_layouts={stream.layout},apad,{tail}")
             else:
                 out.append(f"anullsrc=r={stream.rate}:cl={stream.layout},aformat=sample_fmts=fltp,{tail}")
-    kind = "v=1:a=0" if stream.type == "video" else "v=0:a=1"
+    # FFmpeg 7.1 forgets the frame rate in setpts, and encoders then get a wrong one or refuse to start.
+    kind = f"v=1:a=0,fps={rate}" if stream.type == "video" else "v=0:a=1"
     return ";".join(out) + f";{names}concat=n={len(parts)}:{kind}"
 
 

@@ -71,7 +71,7 @@ def print_scan() -> int:
         if works:
             print(f"  {fam:8} {', '.join(sorted(works))}")
     for a in advise(caps):
-        print(f"\n[{a.level}] {a.title}: {a.why}\n  {a.command}")
+        print(f"\n[{a.level}] {a.title}: {a.why}" + (f"\n  {a.command}" if a.command else ""))
     return 0
 
 

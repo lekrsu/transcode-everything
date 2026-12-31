@@ -94,8 +94,10 @@ def cpu_name() -> str:
 def fingerprint() -> str:
     """Changes when FFmpeg, the kernel, a GPU or a GPU driver changes."""
     parts = [str(SCHEMA), run(["ffmpeg", "-version"])[1], os.uname().release, json.dumps(gpus())]
-    for pattern in ("/usr/lib*/dri/*_drv_video.so", "/usr/lib*/*/dri/*_drv_video.so", "/usr/share/vulkan/icd.d/*",
-                    "/usr/lib*/libcuda.so.1", "/usr/lib*/libamfrt64.so.1", "/usr/lib*/libsvtav1*", "/usr/lib*/libx26*"):
+    patterns = ["/usr/share/vulkan/icd.d/*"]
+    for lib in ("dri/*_drv_video.so", "libcuda.so.1", "libamfrt64.so.1", "lib[Ss]vt[Aa]v1*", "libx26*"):
+        patterns += [f"/usr/lib*/{lib}", f"/usr/lib*/*-linux-gnu*/{lib}"]  # Debian has a folder per architecture
+    for pattern in patterns:
         parts += [f"{p}:{os.stat(p).st_mtime_ns}" for p in sorted(glob.glob(pattern)) if os.path.exists(p)]
     return hashlib.sha256("\n".join(parts).encode()).hexdigest()
 

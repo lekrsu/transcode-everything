@@ -60,13 +60,15 @@ def advise(caps: Caps | None) -> list:
             out.append(Advice("useful", "Vulkan driver", "Turns HDR into SDR on the GPU, with better colours.",
                               command("vk-" + v)))
     aur = "paru -S {}" if shutil.which("paru") else "yay -S {}" if shutil.which("yay") else ""
-    full = aur.format("ffmpeg-full") if aur and distro() == "arch" else ""
+    arch = distro() == "arch"
+    full = aur.format("ffmpeg-full") if aur and arch else ""
     if not caps.encoders("vvc"):
         out.append(Advice("optional", "H.266 / VVC encoder",
-                          "This FFmpeg reads H.266 but cannot write it. A build with libvvenc can; on Arch that is "
-                          "ffmpeg-full from the AUR. It replaces the normal ffmpeg package and takes long to build.", full))
+                          "This FFmpeg cannot write H.266. A build with libvvenc can" +
+                          ("; on Arch that is ffmpeg-full from the AUR. It replaces the normal ffmpeg package and "
+                           "takes long to build." if arch else "."), full))
     if "libfdk_aac" not in caps.d["encoders"]:
         out.append(Advice("optional", "Fraunhofer AAC encoder",
-                          "Slightly better AAC at low bitrates. The built-in encoder is fine at normal ones. "
-                          "Also part of ffmpeg-full.", full))
+                          "Slightly better AAC at low bitrates. The built-in encoder is fine at normal ones. " +
+                          ("Also part of ffmpeg-full." if arch else "Needs an FFmpeg built with libfdk_aac."), full))
     return out
